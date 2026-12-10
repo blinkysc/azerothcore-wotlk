@@ -45,6 +45,20 @@ void UpdateData::AddUpdateBlock(UpdateData const& block)
     m_blockCount += block.m_blockCount;
 }
 
+void UpdateData::AddRawBlock(uint8 const* data, std::size_t size)
+{
+    if (!data || size == 0)
+        return;
+
+    m_data.append(data, size);
+    ++m_blockCount;
+}
+
+void UpdateData::Reserve(std::size_t bytes)
+{
+    m_data.reserve(bytes);
+}
+
 bool UpdateData::BuildPacket(WorldPacket& packet)
 {
     ASSERT(packet.empty());

@@ -16,13 +16,41 @@
  */
 
 #include "TargetedMovementGenerator.h"
+#include "AsyncPathingPool.h"
 #include "Creature.h"
 #include "CreatureAI.h"
+#include "Map.h"
 #include "MoveSplineInit.h"
 #include "Pet.h"
 #include "Player.h"
 #include "Spell.h"
 #include "Transport.h"
+#include <chrono>
+
+namespace
+{
+    bool CalculatePathTimed(PathGenerator& path, Map* map, float x, float y, float z, bool forceDest)
+    {
+        auto const start = std::chrono::steady_clock::now();
+        bool const result = path.CalculatePath(x, y, z, forceDest);
+        if (map)
+        {
+            auto const elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            map->RecordPathSpentUs(elapsed > 0 ? static_cast<uint64>(elapsed) : 0);
+        }
+
+        return result;
+    }
+
+    bool CanUseAsyncPathing(Unit const* owner, Map const* map)
+    {
+        return map && sAsyncPathingPool->IsRunning() &&
+               map->GetMapCollisionData().GetMMapNavMeshSharedPtr() != nullptr &&
+               !owner->GetTransport() &&
+               !owner->HasUnitState(UNIT_STATE_IGNORE_PATHFINDING);
+    }
+}
 
 static bool IsMutualChase(Unit* owner, Unit* target)
 {
@@ -69,6 +97,7 @@ void ChaseMovementGenerator<T>::SetOffsetAndAngle(std::optional<ChaseRange> dist
     _angle = angle;
     _fallbackPositioning = false;
     _lastTargetPosition.reset();
+    _pendingPathRequestId = 0;
 }
 
 template<class T>
@@ -77,6 +106,7 @@ void ChaseMovementGenerator<T>::SetNewTarget(Unit* target)
     SetTarget(target);
     _fallbackPositioning = false;
     _lastTargetPosition.reset();
+    _pendingPathRequestId = 0;
 }
 
 template<class T>
@@ -88,7 +118,7 @@ void ChaseMovementGenerator<T>::DistanceYourself(T* owner, float distance)
 
     float x, y, z;
     GetTarget()->GetNearPoint(owner, x, y, z, owner->GetBoundaryRadius(), distance, GetTarget()->GetAngle(owner));
-    if (DispatchSplineToPosition(owner, x, y, z, false, false, 0.f, false, false))
+    if (DispatchSplineToPosition(owner, x, y, z, false, false, 0.f, false, false, false))
     {
         m_currentMode = CHASE_MODE_DISTANCING;
         if constexpr (!std::is_same_v<T, Player>)
@@ -99,7 +129,7 @@ void ChaseMovementGenerator<T>::DistanceYourself(T* owner, float distance)
 }
 
 template<class T>
-bool ChaseMovementGenerator<T>::DispatchSplineToPosition(T* owner, float x, float y, float z, bool walk, bool cutPath, float maxTarget, bool forceDest, bool target)
+bool ChaseMovementGenerator<T>::DispatchSplineToPosition(T* owner, float x, float y, float z, bool walk, bool cutPath, float maxTarget, bool forceDest, bool target, bool allowAsync)
 {
     Creature* cOwner = owner->ToCreature();
     G3D::Vector3 const targetPos = GetTarget()->GetPosition();
@@ -123,7 +153,20 @@ bool ChaseMovementGenerator<T>::DispatchSplineToPosition(T* owner, float x, floa
         return true;
     };
 
-    bool pathFailed = !i_path->CalculatePath(x, y, z, forceDest) || !isPathUsable();
+    Map* map = owner->GetMap();
+    if (allowAsync && map && !map->TryConsumePathBudget() && CanUseAsyncPathing(owner, map))
+    {
+        AsyncPathRequest req = i_path->BuildAsyncRequest(x, y, z, forceDest);
+        if (uint64 const reqId = map->EnqueueAsyncPath(std::move(req)))
+        {
+            _pendingPathRequestId = reqId;
+            _pendingPath = { x, y, z, maxTarget, walk, cutPath, forceDest, target };
+            return true;
+        }
+    }
+
+    _pendingPathRequestId = 0;
+    bool pathFailed = !CalculatePathTimed(*i_path, map, x, y, z, forceDest) || !isPathUsable();
     bool usedFallback = false;
 
     // Targets with an oversized combat reach can stand entirely over unwalkable space
@@ -140,7 +183,7 @@ bool ChaseMovementGenerator<T>::DispatchSplineToPosition(T* owner, float x, floa
         owner->UpdateAllowedPositionZ(x, y, z);
         if (std::abs(z - targetPos.z) < maxTarget)
         {
-            pathFailed = !i_path->CalculatePath(x, y, z, forceDest) || !isPathUsable();
+            pathFailed = !CalculatePathTimed(*i_path, map, x, y, z, forceDest) || !isPathUsable();
             // the destination already lies on the melee ring, nothing to cut
             cutPath = false;
 
@@ -161,7 +204,7 @@ bool ChaseMovementGenerator<T>::DispatchSplineToPosition(T* owner, float x, floa
                 x = targetPos.x;
                 y = targetPos.y;
                 z = groundZ;
-                pathFailed = !i_path->CalculatePath(x, y, z, forceDest) || !isPathUsable();
+                pathFailed = !CalculatePathTimed(*i_path, map, x, y, z, forceDest) || !isPathUsable();
                 cutPath = true;
                 if (!pathFailed)
                     usedFallback = true;
@@ -208,6 +251,121 @@ bool ChaseMovementGenerator<T>::DispatchSplineToPosition(T* owner, float x, floa
 }
 
 template<class T>
+void ChaseMovementGenerator<T>::OnAsyncPathCompleted(T* owner, AsyncPathResult&& result)
+{
+    if (result.RequestId == 0 || result.RequestId != _pendingPathRequestId)
+        return;
+
+    _pendingPathRequestId = 0;
+
+    if (!owner || !owner->IsAlive() || !GetTarget() || !GetTarget()->IsInWorld() || !owner->IsInMap(GetTarget()))
+    {
+        _lastTargetPosition.reset();
+        return;
+    }
+
+    Creature* cOwner = owner->ToCreature();
+    bool const isStoppedBecauseOfCasting = cOwner && cOwner->IsMovementPreventedByCasting();
+    if (owner->HasUnitState(UNIT_STATE_NO_COMBAT_MOVEMENT | UNIT_STATE_NOT_MOVE) || HasLostTarget(owner) || isStoppedBecauseOfCasting)
+    {
+        _lastTargetPosition.reset();
+        return;
+    }
+
+    if (!i_path)
+        i_path = std::make_unique<PathGenerator>(owner);
+
+    auto isPathUsable = [&]()
+    {
+        uint32 const pathType = i_path->GetPathType();
+        if (pathType & PATHFIND_NOPATH)
+            return false;
+
+        if (cOwner && (cOwner->IsPet() || cOwner->IsControlledByPlayer())
+            && !GetTarget()->IsCharmedOwnedByPlayerOrPlayer())
+            if (pathType & PATHFIND_INCOMPLETE)
+                return false;
+
+        return true;
+    };
+
+    bool const applied = i_path->ApplyAsyncPathResult(std::move(result), _pendingPath.DestX, _pendingPath.DestY, _pendingPath.DestZ);
+    bool pathFailed = !applied || !isPathUsable();
+    bool usedFallback = false;
+    bool cutPath = _pendingPath.CutPath;
+    G3D::Vector3 const targetPos = GetTarget()->GetPosition();
+
+    if (pathFailed && (!_range || _range->MaxRange <= CONTACT_DISTANCE)
+        && !GetTarget()->IsCharmedOwnedByPlayerOrPlayer() && GetTarget()->GetCombatReach() > NOMINAL_MELEE_RANGE)
+    {
+        Map* map = owner->GetMap();
+        float x = _pendingPath.DestX;
+        float y = _pendingPath.DestY;
+        float z = targetPos.z;
+        GetTarget()->GetNearPoint2D(owner, x, y, 0.0f, GetTarget()->GetAngle(owner));
+        owner->UpdateAllowedPositionZ(x, y, z);
+        if (std::abs(z - targetPos.z) < _pendingPath.MaxTarget)
+        {
+            pathFailed = !CalculatePathTimed(*i_path, map, x, y, z, _pendingPath.ForceDest) || !isPathUsable();
+            cutPath = false;
+
+            if (!pathFailed)
+                usedFallback = true;
+        }
+
+        if (pathFailed)
+        {
+            float groundZ = targetPos.z;
+            owner->UpdateAllowedPositionZ(targetPos.x, targetPos.y, groundZ);
+            if (std::abs(groundZ - targetPos.z) < _pendingPath.MaxTarget)
+            {
+                x = targetPos.x;
+                y = targetPos.y;
+                z = groundZ;
+                pathFailed = !CalculatePathTimed(*i_path, map, x, y, z, _pendingPath.ForceDest) || !isPathUsable();
+                cutPath = true;
+                if (!pathFailed)
+                    usedFallback = true;
+            }
+        }
+    }
+
+    if (pathFailed)
+    {
+        _fallbackPositioning = false;
+        if (cOwner)
+        {
+            cOwner->SetCannotReachTarget(GetTarget()->GetGUID());
+
+            if (cOwner->IsPet() || cOwner->IsControlledByPlayer())
+                cOwner->AttackStop();
+        }
+
+        owner->StopMoving();
+        return;
+    }
+
+    _fallbackPositioning = usedFallback;
+
+    if (cutPath)
+        i_path->ShortenPathUntilDist(targetPos, _pendingPath.MaxTarget);
+
+    if (cOwner)
+        cOwner->SetCannotReachTarget();
+
+    owner->AddUnitState(UNIT_STATE_CHASE_MOVE);
+    i_recalculateTravel = true;
+
+    Movement::MoveSplineInit init(owner);
+    init.MovebyPath(i_path->GetPath());
+    if (_pendingPath.TargetFacing)
+        init.SetFacing(GetTarget());
+
+    init.SetWalk(_pendingPath.Walk);
+    init.Launch();
+}
+
+template<class T>
 bool ChaseMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
 {
     if (!GetTarget() || !GetTarget()->IsInWorld() || !owner->IsInMap(GetTarget()))
@@ -220,6 +378,7 @@ bool ChaseMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
     {
         owner->StopMoving();
         _lastTargetPosition.reset();
+        _pendingPathRequestId = 0;
         return true;
     }
 
@@ -232,6 +391,7 @@ bool ChaseMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
         // Every time a caster mob stops to cast a spell, the leash timer ticks down. Once the timer expires, the mob evades and walks home.
         owner->StopMoving();
         _lastTargetPosition.reset();
+        _pendingPathRequestId = 0;
 
         if (cOwner)
             cOwner->SetCannotReachTarget();
@@ -415,6 +575,7 @@ void ChaseMovementGenerator<Player>::DoInitialize(Player* owner)
     i_path = nullptr;
     _lastTargetPosition.reset();
     _fallbackPositioning = false;
+    _pendingPathRequestId = 0;
     owner->StopMoving();
     owner->AddUnitState(UNIT_STATE_CHASE);
 }
@@ -425,6 +586,7 @@ void ChaseMovementGenerator<Creature>::DoInitialize(Creature* owner)
     i_path = nullptr;
     _lastTargetPosition.reset();
     _fallbackPositioning = false;
+    _pendingPathRequestId = 0;
     i_recheckDistance.Reset(0);
     i_leashExtensionTimer.Reset(owner->GetAttackTime(BASE_ATTACK));
     owner->AddUnitState(UNIT_STATE_CHASE);
@@ -433,6 +595,7 @@ void ChaseMovementGenerator<Creature>::DoInitialize(Creature* owner)
 template<class T>
 void ChaseMovementGenerator<T>::DoFinalize(T* owner)
 {
+    _pendingPathRequestId = 0;
     owner->ClearUnitState(UNIT_STATE_CHASE | UNIT_STATE_CHASE_MOVE);
     if (Creature* cOwner = owner->ToCreature())
     {
@@ -625,6 +788,7 @@ bool FollowMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
         i_path = nullptr;
         owner->StopMoving();
         _lastTargetPosition.reset();
+        _pendingPathRequestId = 0;
         return true;
     }
 
@@ -705,7 +869,20 @@ bool FollowMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
         if (owner->IsHovering())
             owner->UpdateAllowedPositionZ(x, y, z);
 
-        bool success = i_path->CalculatePath(x, y, z, forceDest);
+        Map* map = owner->GetMap();
+        if (map && !map->TryConsumePathBudget() && CanUseAsyncPathing(owner, map))
+        {
+            AsyncPathRequest req = i_path->BuildAsyncRequest(x, y, z, forceDest);
+            if (uint64 const reqId = map->EnqueueAsyncPath(std::move(req)))
+            {
+                _pendingPathRequestId = reqId;
+                _pendingPath = { x, y, z, followingMaster, isFollowingPlayer };
+                return true;
+            }
+        }
+
+        _pendingPathRequestId = 0;
+        bool success = CalculatePathTimed(*i_path, map, x, y, z, forceDest);
         if (!success || (i_path->GetPathType() & PATHFIND_NOPATH && !followingMaster))
         {
             if (!owner->IsStopped())
@@ -748,16 +925,80 @@ bool FollowMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
 }
 
 template<class T>
+void FollowMovementGenerator<T>::OnAsyncPathCompleted(T* owner, AsyncPathResult&& result)
+{
+    if (result.RequestId == 0 || result.RequestId != _pendingPathRequestId)
+        return;
+
+    _pendingPathRequestId = 0;
+
+    if (!owner || !owner->IsAlive() || !GetTarget() || !GetTarget()->IsInWorld() || !owner->IsInMap(GetTarget()))
+        return;
+
+    Creature* cOwner = owner->ToCreature();
+    if (owner->HasUnitState(UNIT_STATE_NOT_MOVE) || (cOwner && cOwner->IsMovementPreventedByCasting()))
+    {
+        _lastTargetPosition.reset();
+        return;
+    }
+
+    Unit* target = GetTarget();
+    if (!i_path)
+        i_path = std::make_unique<PathGenerator>(owner);
+
+    bool const success = i_path->ApplyAsyncPathResult(std::move(result), _pendingPath.DestX, _pendingPath.DestY, _pendingPath.DestZ);
+    if (!success || ((i_path->GetPathType() & PATHFIND_NOPATH) && !_pendingPath.FollowingMaster))
+    {
+        if (!owner->IsStopped())
+            owner->StopMoving();
+
+        if (cOwner && _pendingPath.IsFollowingPlayer)
+        {
+            float const distance = owner->GetDistance2d(target);
+            if (distance > 20.f)
+            {
+                float teleX;
+                float teleY;
+                float teleZ;
+
+                target->GetClosePoint(teleX, teleY, teleZ, owner->GetCombatReach());
+                teleZ = owner->GetMapHeight(teleX, teleY, teleZ);
+                owner->NearTeleportTo(teleX, teleY, teleZ, target->GetOrientation());
+                _lastTargetPosition.reset();
+                _lastPredictedPosition.reset();
+            }
+        }
+
+        return;
+    }
+
+    owner->AddUnitState(UNIT_STATE_FOLLOW_MOVE);
+
+    Movement::MoveSplineInit init(owner);
+    init.MovebyPath(i_path->GetPath());
+    if (_inheritWalkState)
+        init.SetWalk(target->IsWalking());
+
+    if (_inheritSpeed)
+        if (Optional<float> velocity = GetVelocity(owner, target, i_path->GetActualEndPosition(), owner->IsGuardian()))
+            init.SetVelocity(*velocity);
+
+    init.Launch();
+}
+
+template<class T>
 void FollowMovementGenerator<T>::DoInitialize(T* owner)
 {
     i_path = nullptr;
     _lastTargetPosition.reset();
+    _pendingPathRequestId = 0;
     owner->AddUnitState(UNIT_STATE_FOLLOW);
 }
 
 template<class T>
 void FollowMovementGenerator<T>::DoFinalize(T* owner)
 {
+    _pendingPathRequestId = 0;
     owner->ClearUnitState(UNIT_STATE_FOLLOW | UNIT_STATE_FOLLOW_MOVE);
 }
 
@@ -794,6 +1035,8 @@ template void ChaseMovementGenerator<Creature>::DistanceYourself(Creature*, floa
 template void ChaseMovementGenerator<Player>::SetOffsetAndAngle(std::optional<ChaseRange>, std::optional<ChaseAngle>);
 template void ChaseMovementGenerator<Player>::SetNewTarget(Unit*);
 template void ChaseMovementGenerator<Player>::DistanceYourself(Player*, float);
+template void ChaseMovementGenerator<Player>::OnAsyncPathCompleted(Player*, AsyncPathResult&&);
+template void ChaseMovementGenerator<Creature>::OnAsyncPathCompleted(Creature*, AsyncPathResult&&);
 
 template void FollowMovementGenerator<Player>::DoInitialize(Player*);
 template void FollowMovementGenerator<Creature>::DoInitialize(Creature*);
@@ -803,3 +1046,5 @@ template void FollowMovementGenerator<Player>::DoReset(Player*);
 template void FollowMovementGenerator<Creature>::DoReset(Creature*);
 template bool FollowMovementGenerator<Player>::DoUpdate(Player*, uint32);
 template bool FollowMovementGenerator<Creature>::DoUpdate(Creature*, uint32);
+template void FollowMovementGenerator<Player>::OnAsyncPathCompleted(Player*, AsyncPathResult&&);
+template void FollowMovementGenerator<Creature>::OnAsyncPathCompleted(Creature*, AsyncPathResult&&);

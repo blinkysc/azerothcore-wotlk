@@ -83,6 +83,8 @@ bool WorldSocketMgr::StartWorldNetwork(Acore::Asio::IoContext& ioContext, std::s
     _preAuthTimeout = sConfigMgr->GetOption<uint32>("Network.PreAuthTimeout",
         WorldSocket::DEFAULT_PRE_AUTH_TIMEOUT);
 
+    ReloadBatcherConfig(sConfigMgr->GetOption<int>("Compression", 1));
+
     if (!BaseSocketMgr::StartNetwork(ioContext, bindIp, port, threadCount))
         return false;
 
@@ -90,6 +92,35 @@ bool WorldSocketMgr::StartWorldNetwork(Acore::Asio::IoContext& ioContext, std::s
 
     sScriptMgr->OnNetworkStart(ioContext);
     return true;
+}
+
+void WorldSocketMgr::ReloadBatcherConfig(int compressionLevel)
+{
+    _batchingEnabled.store(
+        sConfigMgr->GetOption<bool>("Network.Batching.Enable", true), std::memory_order_relaxed);
+    _movesCompressThreshold.store(
+        sConfigMgr->GetOption<uint32>("Network.Batching.MovesCompressionThreshold", 300), std::memory_order_relaxed);
+    _updateObjectCompressThreshold.store(
+        sConfigMgr->GetOption<uint32>("Network.Batching.UpdateObjectCompressionThreshold", 100),
+        std::memory_order_relaxed);
+
+    if (compressionLevel < 1 || compressionLevel > 9)
+    {
+        LOG_ERROR("network", "Compression ({}) must be in range 1..9. Using default 1.", compressionLevel);
+        compressionLevel = 1;
+    }
+
+    _compressionLevel.store(compressionLevel, std::memory_order_relaxed);
+}
+
+PacketBatcherConfig WorldSocketMgr::GetBatcherConfig() const noexcept
+{
+    PacketBatcherConfig cfg;
+    cfg.Enabled = _batchingEnabled.load(std::memory_order_relaxed);
+    cfg.MovesCompressThreshold = _movesCompressThreshold.load(std::memory_order_relaxed);
+    cfg.UpdateObjectCompressThreshold = _updateObjectCompressThreshold.load(std::memory_order_relaxed);
+    cfg.CompressionLevel = _compressionLevel.load(std::memory_order_relaxed);
+    return cfg;
 }
 
 void WorldSocketMgr::StopNetwork()

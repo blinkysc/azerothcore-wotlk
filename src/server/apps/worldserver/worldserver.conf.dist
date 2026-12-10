@@ -453,6 +453,34 @@ Network.EnableProxyProtocol = 0
 Network.UseSocketActivation = 0
 
 #
+#    Network.Batching.Enable
+#        Description: Enable outbound packet batching on network threads (coalesces movement
+#                     updates into SMSG_COMPRESSED_MOVES and packs eligible SMSG_UPDATE_OBJECT
+#                     packets into SMSG_COMPRESSED_UPDATE_OBJECT). Reloadable via ".reload config".
+#        Default:     1 - (Enabled)
+#                     0 - (Disabled)
+
+Network.Batching.Enable = 1
+
+#
+#    Network.Batching.MovesCompressionThreshold
+#        Description: Byte threshold at or above which batched movement packets are emitted as
+#                     SMSG_COMPRESSED_MOVES using the configured Compression level.
+#                     Reloadable via ".reload config".
+#        Default:     300
+
+Network.Batching.MovesCompressionThreshold = 300
+
+#
+#    Network.Batching.UpdateObjectCompressionThreshold
+#        Description: Byte threshold at or above which SMSG_UPDATE_OBJECT packets are compressed
+#                     into SMSG_COMPRESSED_UPDATE_OBJECT using the configured Compression level.
+#                     Reloadable via ".reload config".
+#        Default:     100
+
+Network.Batching.UpdateObjectCompressionThreshold = 100
+
+#
 ###################################################################################################
 
 ###################################################################################################
@@ -1491,6 +1519,96 @@ PreloadAllNonInstancedMapGrids = 0
 #                     1 - (don't cache, uses more cpu)
 
 DontCacheRandomMovementPaths = 0
+
+#
+#    Pathfinding.TickBudgetUs
+#        Description: Per-map, per-tick synchronous pathfinding CPU budget in microseconds.
+#                     Once exceeded during a map tick, remaining path requests are offloaded to
+#                     the asynchronous pathing worker pool when running. Set to 0 to disable the
+#                     synchronous budget check. Reloadable via ".reload config".
+#        Default:     3000
+
+Pathfinding.TickBudgetUs = 3000
+
+#
+#    Pathfinding.AsyncThreads
+#        Description: Number of background worker threads used by the asynchronous pathfinding pool.
+#                     Set to 0 to disable asynchronous pathfinding workers. Out-of-range values are
+#                     rejected and fall back to the default. Cannot be changed on config reload.
+#        Range:       0-64
+#        Default:     2
+
+Pathfinding.AsyncThreads = 2
+
+#
+#    Pathfinding.AsyncMaxPending
+#        Description: Pending request queue capacity for the asynchronous pathfinding pool.
+#                     Requests enqueued while the queue is full are dropped and counted in
+#                     ".server perf". Out-of-range values are rejected and fall back to the default.
+#                     Reloadable via ".reload config".
+#        Range:       >= 1
+#        Default:     4096
+
+Pathfinding.AsyncMaxPending = 4096
+
+#
+#    ObjectMgr.SealAfterBoot
+#        Description: Seal ObjectMgr into read-only mode after initial world startup completes.
+#                     When enabled, runtime ObjectMgr mutations, WorldDatabase creature/gameobject
+#                     SaveToDB/DeleteFromDB writes, and mutating GM reload/spawn/tele/chatfilter/
+#                     waypoint commands are disabled. Cannot be changed on config reload.
+#        Default:     0 - (Disabled)
+#                     1 - (Enabled)
+
+ObjectMgr.SealAfterBoot = 0
+
+#
+#    TickProfiler.Enable
+#        Description: Enable microsecond stage histograms for world and map tick stages, queried
+#                     and reset via ".server perf [reset|json]". Reloadable via ".reload config".
+#        Default:     0 - (Disabled)
+#                     1 - (Enabled)
+
+TickProfiler.Enable = 0
+
+#
+#    ZoneScope.Enabled
+#        Description: Restrict map tile loading on ZoneScope.MapId to tiles intersecting the zone
+#                     IDs listed in ZoneScope.ZoneIds (expanded by ZoneScope.HaloTiles).
+#                     Cannot be changed on config reload.
+#        Default:     0 - (Disabled)
+#                     1 - (Enabled)
+
+ZoneScope.Enabled = 0
+
+#
+#    ZoneScope.MapId
+#        Description: Non-instanceable map ID to restrict when ZoneScope.Enabled is enabled.
+#                     Invalid or instanceable map IDs log an error and leave no scope applied.
+#                     Cannot be changed on config reload.
+#        Default:     0
+
+ZoneScope.MapId = 0
+
+#
+#    ZoneScope.HaloTiles
+#        Description: Number of surrounding border tiles to include around each matched zone tile
+#                     when ZoneScope.Enabled is enabled. Out-of-range values are rejected and fall
+#                     back to the default. Cannot be changed on config reload.
+#        Range:       0-63
+#        Default:     1
+
+ZoneScope.HaloTiles = 1
+
+#
+#    ZoneScope.ZoneIds
+#        Description: Comma-separated list of AreaTable zone IDs to include when ZoneScope.Enabled
+#                     is enabled (e.g., "12,40"). Ignored when ZoneScope.Enabled is 0; if empty,
+#                     containing no valid IDs, or matching 0 tiles while enabled, an error is logged
+#                     and no scope is applied. Cannot be changed on config reload.
+#        Default:     ""
+
+ZoneScope.ZoneIds = ""
 
 #
 ###################################################################################################

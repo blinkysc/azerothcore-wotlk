@@ -16,6 +16,7 @@
  */
 
 #include "RandomMovementGenerator.h"
+#include "AsyncPathingPool.h"
 #include "Creature.h"
 #include "CreatureGroups.h"
 #include "Map.h"
@@ -26,11 +27,54 @@
 #include "Spell.h"
 #include "Util.h"
 #include "World.h"
+#include <algorithm>
+#include <chrono>
+
+namespace
+{
+    bool ValidateRandomGroundPath(Creature* creature, Map const* map, PathGenerator const& pathGen,
+                                  float x, float y, float levelZ, Movement::PointsArray& outPath)
+    {
+        if (pathGen.GetPathType() & PATHFIND_NOPATH)
+            return false;
+
+        // generated path is too long
+        float const pathLen = pathGen.getPathLength();
+        if (pathLen * pathLen > creature->GetExactDistSq(x, y, levelZ) * MAX_PATH_LENGHT_FACTOR * MAX_PATH_LENGHT_FACTOR)
+            return false;
+
+        outPath = pathGen.GetPath();
+        if (outPath.size() < 2)
+            return false;
+
+        Movement::PointsArray::iterator itr = outPath.begin();
+        Movement::PointsArray::iterator itrNext = outPath.begin() + 1;
+        for (; itrNext != outPath.end(); ++itr, ++itrNext)
+        {
+            float const distDiff = std::sqrt(((*itr).x - (*itrNext).x) * ((*itr).x - (*itrNext).x) +
+                                             ((*itr).y - (*itrNext).y) * ((*itr).y - (*itrNext).y));
+            float const zDiff = std::fabs((*itr).z - (*itrNext).z);
+
+            // Xinef: tree climbing, cut as much as we can
+            if (zDiff > 2.0f || (G3D::fuzzyNe(zDiff, 0.0f) && distDiff / zDiff < 2.15f)) // ~25 deg
+                return false;
+
+            if (!map->isInLineOfSight((*itr).x, (*itr).y, (*itr).z + 2.f, (*itrNext).x, (*itrNext).y, (*itrNext).z + 2.f,
+                                      creature->GetPhaseMask(), LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
+                return false;
+        }
+
+        return true;
+    }
+}
 
 template<class T>
 RandomMovementGenerator<T>::~RandomMovementGenerator() { }
 
 template RandomMovementGenerator<Creature>::~RandomMovementGenerator();
+
+template<>
+void RandomMovementGenerator<Creature>::LaunchPath(Creature* creature, uint8 newPoint, uint16 pathIdx, Movement::PointsArray const& finalPath);
 
 template<>
 void RandomMovementGenerator<Creature>::_setRandomLocation(Creature* creature)
@@ -153,55 +197,33 @@ void RandomMovementGenerator<Creature>::_setRandomLocation(Creature* creature)
             else
                 _pathGenerator->Clear();
 
-            bool result = _pathGenerator->CalculatePath(x, y, levelZ, false);
-            if (result && !(_pathGenerator->GetPathType() & PATHFIND_NOPATH))
+            bool const canAsync = map && sAsyncPathingPool->IsRunning() &&
+                                  map->GetMapCollisionData().GetMMapNavMeshSharedPtr() != nullptr &&
+                                  !creature->GetTransport() &&
+                                  !creature->HasUnitState(UNIT_STATE_IGNORE_PATHFINDING);
+            if (map && !map->TryConsumePathBudget() && canAsync)
             {
-                // generated path is too long
-                float pathLen = _pathGenerator->getPathLength();
-                if (pathLen * pathLen > creature->GetExactDistSq(x, y, levelZ) * MAX_PATH_LENGHT_FACTOR * MAX_PATH_LENGHT_FACTOR)
+                AsyncPathRequest req = _pathGenerator->BuildAsyncRequest(x, y, levelZ, false);
+                if (uint64 const reqId = map->EnqueueAsyncPath(std::move(req)))
                 {
-                    _validPointsVector[_currentPoint].erase(randomIter);
-                    _preComputedPaths.erase(pathIdx);
-                    return;
-                }
-
-                finalPath = _pathGenerator->GetPath();
-                Movement::PointsArray::iterator itr = finalPath.begin();
-                Movement::PointsArray::iterator itrNext = finalPath.begin() + 1;
-                float zDiff, distDiff;
-
-                for (; itrNext != finalPath.end(); ++itr, ++itrNext)
-                {
-                    distDiff = std::sqrt(((*itr).x - (*itrNext).x) * ((*itr).x - (*itrNext).x) + ((*itr).y - (*itrNext).y) * ((*itr).y - (*itrNext).y));
-                    zDiff = std::fabs((*itr).z - (*itrNext).z);
-
-                    // Xinef: tree climbing, cut as much as we can
-                    if (zDiff > 2.0f ||
-                            (G3D::fuzzyNe(zDiff, 0.0f) && distDiff / zDiff < 2.15f)) // ~25˚
-                    {
-                        _validPointsVector[_currentPoint].erase(randomIter);
-                        _preComputedPaths.erase(pathIdx);
-                        return;
-                    }
-
-                    if (!map->isInLineOfSight((*itr).x, (*itr).y, (*itr).z + 2.f, (*itrNext).x, (*itrNext).y, (*itrNext).z + 2.f, creature->GetPhaseMask(),
-                        LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
-                    {
-                        _validPointsVector[_currentPoint].erase(randomIter);
-                        _preComputedPaths.erase(pathIdx);
-                        return;
-                    }
-                }
-
-                // no valid path
-                if (finalPath.size() < 2)
-                {
-                    _validPointsVector[_currentPoint].erase(randomIter);
+                    _pendingPathRequestId = reqId;
+                    _pendingPath = { x, y, levelZ, _currentPoint, newPoint, pathIdx };
                     _preComputedPaths.erase(pathIdx);
                     return;
                 }
             }
-            else
+
+            _pendingPathRequestId = 0;
+            auto const start = std::chrono::steady_clock::now();
+            bool const result = _pathGenerator->CalculatePath(x, y, levelZ, false);
+            if (map)
+            {
+                auto const elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - start).count();
+                map->RecordPathSpentUs(elapsed > 0 ? static_cast<uint64>(elapsed) : 0);
+            }
+
+            if (!result || !ValidateRandomGroundPath(creature, map, *_pathGenerator, x, y, levelZ, finalPath))
             {
                 _validPointsVector[_currentPoint].erase(randomIter);
                 _preComputedPaths.erase(pathIdx);
@@ -210,6 +232,12 @@ void RandomMovementGenerator<Creature>::_setRandomLocation(Creature* creature)
         }
     }
 
+    LaunchPath(creature, newPoint, pathIdx, finalPath);
+}
+
+template<>
+void RandomMovementGenerator<Creature>::LaunchPath(Creature* creature, uint8 newPoint, uint16 pathIdx, Movement::PointsArray const& finalPath)
+{
     _currentPoint = newPoint;
     ASSERT(!finalPath.empty());
     G3D::Vector3 finalPoint = finalPath.back();
@@ -219,14 +247,14 @@ void RandomMovementGenerator<Creature>::_setRandomLocation(Creature* creature)
     bool walk = true;
     switch (creature->GetMovementTemplate().GetRandom())
     {
-    case CreatureRandomMovementType::CanRun:
-        walk = creature->IsWalking();
-        break;
-    case CreatureRandomMovementType::AlwaysRun:
-        walk = false;
-        break;
-    default:
-        break;
+        case CreatureRandomMovementType::CanRun:
+            walk = creature->IsWalking();
+            break;
+        case CreatureRandomMovementType::AlwaysRun:
+            walk = false;
+            break;
+        default:
+            break;
     }
 
     Movement::MoveSplineInit init(creature);
@@ -235,13 +263,13 @@ void RandomMovementGenerator<Creature>::_setRandomLocation(Creature* creature)
     init.Launch();
 
     ++_moveCount;
-    if (roll_chance_i((int32) _moveCount * 25 + 10))
+    if (roll_chance_i((int32)_moveCount * 25 + 10))
     {
         _moveCount = 0;
         _nextMoveTime.Reset(urand(4000, 8000));
     }
 
-    //Call for creature group update
+    // Call for creature group update
     if (creature->GetFormation() && creature->GetFormation()->GetLeader() == creature && creature->GetFormation()->CanLeaderStartMoving())
         creature->GetFormation()->LeaderStartedMoving();
 
@@ -250,8 +278,54 @@ void RandomMovementGenerator<Creature>::_setRandomLocation(Creature* creature)
 }
 
 template<>
+void RandomMovementGenerator<Creature>::OnAsyncPathCompleted(Creature* creature, AsyncPathResult&& result)
+{
+    if (result.RequestId == 0 || result.RequestId != _pendingPathRequestId)
+        return;
+
+    _pendingPathRequestId = 0;
+
+    if (!creature || !creature->IsAlive() || !creature->IsInWorld())
+        return;
+
+    if (creature->_moveState != MAP_OBJECT_CELL_MOVE_NONE ||
+        creature->HasUnitState(UNIT_STATE_NOT_MOVE) ||
+        creature->IsMovementPreventedByCasting() ||
+        creature->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE))
+        return;
+
+    if (_pendingPath.SourcePoint != _currentPoint)
+        return;
+
+    if (!_pathGenerator)
+        _pathGenerator = std::make_unique<PathGenerator>(creature);
+
+    Map* map = creature->GetMap();
+    bool const applied = _pathGenerator->ApplyAsyncPathResult(
+        std::move(result), _pendingPath.DestX, _pendingPath.DestY, _pendingPath.DestZ);
+
+    Movement::PointsArray finalPath;
+    if (!applied || !ValidateRandomGroundPath(
+            creature, map, *_pathGenerator, _pendingPath.DestX, _pendingPath.DestY, _pendingPath.DestZ, finalPath))
+    {
+        std::vector<uint8>& validPts = _validPointsVector[_currentPoint];
+        auto it = std::find(validPts.begin(), validPts.end(), _pendingPath.TargetPoint);
+        if (it != validPts.end())
+            validPts.erase(it);
+
+        _preComputedPaths.erase(_pendingPath.PathIdx);
+        return;
+    }
+
+    Movement::PointsArray& cachedPath = _preComputedPaths[_pendingPath.PathIdx];
+    cachedPath = std::move(finalPath);
+    LaunchPath(creature, _pendingPath.TargetPoint, _pendingPath.PathIdx, cachedPath);
+}
+
+template<>
 void RandomMovementGenerator<Creature>::DoInitialize(Creature* creature)
 {
+    _pendingPathRequestId = 0;
     if (!creature->IsAlive())
         return;
 
@@ -285,6 +359,7 @@ void RandomMovementGenerator<Creature>::DoReset(Creature* creature)
 template<>
 void RandomMovementGenerator<Creature>::DoFinalize(Creature* creature)
 {
+    _pendingPathRequestId = 0;
     creature->ClearUnitState(UNIT_STATE_ROAMING | UNIT_STATE_ROAMING_MOVE);
 }
 
@@ -293,6 +368,7 @@ bool RandomMovementGenerator<Creature>::DoUpdate(Creature* creature, const uint3
 {
     if (creature->HasUnitState(UNIT_STATE_NOT_MOVE) || creature->IsMovementPreventedByCasting())
     {
+        _pendingPathRequestId = 0;
         _nextMoveTime.Reset(0);  // Expire the timer
         creature->StopMoving();
         return true;
@@ -301,12 +377,13 @@ bool RandomMovementGenerator<Creature>::DoUpdate(Creature* creature, const uint3
     // xinef: if we got disable move flag, do not remove default generator - just prevent movement
     if (creature->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE))
     {
+        _pendingPathRequestId = 0;
         _nextMoveTime.Reset(0);  // Expire the timer
         creature->ClearUnitState(UNIT_STATE_ROAMING_MOVE);
         return true;
     }
 
-    if (creature->movespline->Finalized())
+    if (creature->movespline->Finalized() && _pendingPathRequestId == 0)
     {
         _nextMoveTime.Update(diff);
         if (_nextMoveTime.Passed())

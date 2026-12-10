@@ -426,6 +426,10 @@ void Creature::RemoveCorpse(bool setSpawnTime, bool skipVisibility)
     {
         m_corpseRemoveTime = GameTime::GetGameTime().count();
         setDeathState(DeathState::Dead);
+        if (IsInWorld())
+            if (Map* map = FindMap())
+                map->RefreshSpatialEntityFlags(this);
+
         RemoveAllAuras();
         if (!skipVisibility) // pussywizard
             DestroyForVisiblePlayers(); // pussywizard: previous UpdateObjectVisibility()
@@ -1393,6 +1397,12 @@ bool Creature::isTappedBy(Player const* player) const
 
 void Creature::SaveToDB()
 {
+    if (sObjectMgr->IsSealed())
+    {
+        LOG_WARN("entities.unit", "Cannot save Creature {} to DB while ObjectMgr is sealed", GetGUID().ToString());
+        return;
+    }
+
     // this should only be used when the creature has already been loaded
     // preferably after adding to map, because mapid may not be valid otherwise
     CreatureData const* data = sObjectMgr->GetCreatureData(m_spawnId);
@@ -1408,6 +1418,12 @@ void Creature::SaveToDB()
 
 void Creature::SaveToDB(uint32 mapid, uint8 spawnMask, uint32 phaseMask)
 {
+    if (sObjectMgr->IsSealed())
+    {
+        LOG_WARN("entities.unit", "Cannot save Creature {} to DB while ObjectMgr is sealed", GetGUID().ToString());
+        return;
+    }
+
     // update in loaded data
     if (!m_spawnId)
         m_spawnId = sObjectMgr->GenerateCreatureSpawnId();
@@ -1848,6 +1864,12 @@ bool Creature::hasInvolvedQuest(uint32 quest_id) const
 
 void Creature::DeleteFromDB()
 {
+    if (sObjectMgr->IsSealed())
+    {
+        LOG_ERROR("entities.creature", "Cannot delete Creature from DB while ObjectMgr is sealed");
+        return;
+    }
+
     if (!m_spawnId)
     {
         LOG_ERROR("entities.unit", "Trying to delete not saved creature: {}", GetGUID().ToString());
@@ -2066,6 +2088,11 @@ void Creature::setDeathState(DeathState state, bool despawn)
         if (GetCreatureData() && GetPhaseMask() != GetCreatureData()->phaseMask)
             SetPhaseMask(GetCreatureData()->phaseMask, false);
     }
+
+    if (m_deathState == DeathState::Dead || m_deathState == DeathState::Corpse || m_deathState == DeathState::Alive)
+        if (IsInWorld())
+            if (Map* map = FindMap())
+                map->RefreshSpatialEntityFlags(this);
 }
 
 /**
@@ -3499,6 +3526,10 @@ void Creature::SetObjectScale(float scale)
         combatReach = DEFAULT_COMBAT_REACH;
 
     SetFloatValue(UNIT_FIELD_COMBATREACH, combatReach * scale);
+
+    if (IsInWorld())
+        if (Map* map = FindMap())
+            map->RefreshSpatialEntityFlags(this);
 }
 
 void Creature::SetDisplayFromModel(uint32 modelIdx)

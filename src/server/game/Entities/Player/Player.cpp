@@ -1777,6 +1777,9 @@ void Player::AddToWorld()
     ///- The player should only be added when logging in
     Unit::AddToWorld();
 
+    if (WorldSession* session = GetSession())
+        session->SetSocketInWorld(true);
+
     for (uint8 i = PLAYER_SLOT_START; i < PLAYER_SLOT_END; ++i)
         if (m_items[i])
             m_items[i]->AddToWorld();
@@ -1784,6 +1787,9 @@ void Player::AddToWorld()
 
 void Player::RemoveFromWorld()
 {
+    if (WorldSession* session = GetSession())
+        session->SetSocketInWorld(false);
+
     // cleanup
     if (IsInWorld())
     {
@@ -5836,6 +5842,11 @@ void Player::SendMessageToSet(WorldPacket const* data, Player const* skipped_rcv
 void Player::SendDirectMessage(WorldPacket const* data) const
 {
     m_session->SendPacket(data);
+}
+
+void Player::SendDirectMessage(WorldPacket const* data, RefCountedPacketBufPtr const& sharedBuf) const
+{
+    m_session->SendPacket(data, sharedBuf);
 }
 
 void Player::SendCinematicStart(uint32 CinematicSequenceId) const
@@ -15948,6 +15959,10 @@ void Player::SetIsSpectator(bool on)
             }
         }
     }
+
+    if (IsInWorld())
+        if (Map* map = FindMap())
+            map->RefreshSpatialEntityFlags(this);
 }
 
 bool Player::NeedSendSpectatorData() const
@@ -16744,6 +16759,10 @@ void Player::SetServerSideVisibility(ServerSideVisibilityType type, AccountTypes
     sScriptMgr->OnPlayerSetServerSideVisibility(this, type, sec);
 
     m_serverSideVisibility.SetValue(type, sec);
+
+    if (IsInWorld())
+        if (Map* map = FindMap())
+            map->RefreshSpatialEntityFlags(this);
 }
 
 void Player::SetServerSideVisibilityDetect(ServerSideVisibilityType type, AccountTypes sec)

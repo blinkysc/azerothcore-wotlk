@@ -1,10 +1,11 @@
+#include "GridTerrainData.h"
 #include "DBCStores.h"
 #include "GridDefines.h"
-#include "GridTerrainData.h"
 #include "Log.h"
 #include "MapDefines.h"
-#include <filesystem>
 #include <G3D/Ray.h>
+#include <algorithm>
+#include <filesystem>
 
 uint16 const holetab_h[4] = { 0x1111, 0x2222, 0x4444, 0x8888 };
 uint16 const holetab_v[4] = { 0x000F, 0x00F0, 0x0F00, 0xF000 };
@@ -52,6 +53,74 @@ TerrainMapDataReadResult GridTerrainData::Load(std::string const& mapFileName)
         return TerrainMapDataReadResult::InvalidHoleData;
 
     return TerrainMapDataReadResult::Success;
+}
+
+bool GridTerrainData::ReadAreaIdsFromMapFile(std::string const& filename, std::vector<uint16>& outAreaIds)
+{
+    outAreaIds.clear();
+
+    std::ifstream fileStream(filename, std::ios::binary);
+    if (!fileStream)
+        return false;
+
+    fileStream.seekg(0, std::ios::end);
+    std::streamoff const endPos = fileStream.tellg();
+    if (!fileStream || endPos < static_cast<std::streamoff>(sizeof(map_fileheader)))
+        return false;
+
+    uint64 const fileSize = static_cast<uint64>(endPos);
+    fileStream.seekg(0, std::ios::beg);
+    if (!fileStream)
+        return false;
+
+    map_fileheader header;
+    if (!fileStream.read(reinterpret_cast<char*>(&header), sizeof(header)))
+        return false;
+
+    if (header.mapMagic != MapMagic.asUInt || header.versionMagic != MapVersionMagic)
+        return false;
+
+    if (!header.areaMapOffset)
+        return true;
+
+    if (header.areaMapOffset < sizeof(map_fileheader) ||
+        header.areaMapSize < sizeof(map_areaHeader) ||
+        static_cast<uint64>(header.areaMapOffset) + header.areaMapSize > fileSize)
+        return false;
+
+    fileStream.seekg(header.areaMapOffset);
+    if (!fileStream)
+        return false;
+
+    map_areaHeader areaHeader;
+    if (!fileStream.read(reinterpret_cast<char*>(&areaHeader), sizeof(areaHeader)) || areaHeader.fourcc != MapAreaMagic.asUInt)
+        return false;
+
+    if (areaHeader.flags & MAP_AREA_NO_AREA)
+    {
+        if (areaHeader.gridArea != 0)
+            outAreaIds.push_back(areaHeader.gridArea);
+
+        return true;
+    }
+
+    if (header.areaMapSize < sizeof(map_areaHeader) + sizeof(LoadedAreaData::AreaMapType))
+        return false;
+
+    LoadedAreaData::AreaMapType areaMap;
+    if (!fileStream.read(reinterpret_cast<char*>(areaMap.data()), sizeof(areaMap)))
+        return false;
+
+    outAreaIds.reserve(areaMap.size());
+    for (uint16 areaId : areaMap)
+    {
+        if (areaId != 0)
+            outAreaIds.push_back(areaId);
+    }
+
+    std::sort(outAreaIds.begin(), outAreaIds.end());
+    outAreaIds.erase(std::unique(outAreaIds.begin(), outAreaIds.end()), outAreaIds.end());
+    return true;
 }
 
 bool GridTerrainData::LoadAreaData(std::ifstream& fileStream, uint32 const offset)

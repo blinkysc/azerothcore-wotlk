@@ -72,6 +72,12 @@ public:
 
     static bool HandleChatFilterAddCommand(ChatHandler* handler, Tail word)
     {
+        if (sObjectMgr->IsSealed())
+        {
+            handler->SendErrorMessage("ObjectMgr is sealed (read-only mode); command disabled.");
+            return false;
+        }
+
         if (word.empty())
             return false;
 
@@ -97,6 +103,12 @@ public:
 
     static bool HandleChatFilterRemoveCommand(ChatHandler* handler, Tail word)
     {
+        if (sObjectMgr->IsSealed())
+        {
+            handler->SendErrorMessage("ObjectMgr is sealed (read-only mode); command disabled.");
+            return false;
+        }
+
         if (word.empty())
             return false;
 

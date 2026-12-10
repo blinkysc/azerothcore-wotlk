@@ -21,9 +21,13 @@
 #include "Creature.h"
 #include "GridNotifiers.h"
 #include "ObjectAccessor.h"
+#include "Optional.h"
 #include "SharedDefines.h"
 #include "WorldSession.h"
 #include "WorldSessionMgr.h"
+#include <array>
+#include <cstddef>
+#include <utility>
 
 enum CreatureTextRange
 {
@@ -126,56 +130,42 @@ template<class Builder>
 class CreatureTextLocalizer
 {
 public:
-    CreatureTextLocalizer(Builder const& builder, ChatMsg msgType) : _builder(builder), _msgType(msgType)
-    {
-        _packetCache.resize(TOTAL_LOCALES, nullptr);
-    }
-
-    ~CreatureTextLocalizer()
-    {
-        for (std::size_t i = 0; i < _packetCache.size(); ++i)
-        {
-            if (_packetCache[i])
-                delete _packetCache[i]->first;
-            delete _packetCache[i];
-        }
-    }
+    CreatureTextLocalizer(Builder const& builder, ChatMsg msgType) : _builder(builder), _msgType(msgType) { }
 
     void operator()(Player* player)
     {
-        LocaleConstant loc_idx = player->GetSession()->GetSessionDbLocaleIndex();
-        WorldPacket* messageTemplate;
-        std::size_t whisperGUIDpos;
+        LocaleConstant locIdx = player->GetSession()->GetSessionDbLocaleIndex();
+        if (static_cast<std::size_t>(locIdx) >= TOTAL_LOCALES)
+            locIdx = DEFAULT_LOCALE;
+
+        Optional<std::pair<WorldPacket, std::size_t>>& cached = _packetCache[static_cast<std::size_t>(locIdx)];
 
         // create if not cached yet
-        if (!_packetCache[loc_idx])
+        if (!cached)
         {
-            messageTemplate = new WorldPacket();
-            whisperGUIDpos = _builder(messageTemplate, loc_idx);
-            _packetCache[loc_idx] = new std::pair<WorldPacket*, std::size_t>(messageTemplate, whisperGUIDpos);
-        }
-        else
-        {
-            messageTemplate = _packetCache[loc_idx]->first;
-            whisperGUIDpos = _packetCache[loc_idx]->second;
+            WorldPacket messageTemplate;
+            std::size_t whisperGUIDpos = _builder(&messageTemplate, locIdx);
+            cached.emplace(std::move(messageTemplate), whisperGUIDpos);
         }
 
-        WorldPacket data(*messageTemplate);
         switch (_msgType)
         {
             case CHAT_MSG_MONSTER_WHISPER:
             case CHAT_MSG_RAID_BOSS_WHISPER:
-                data.put<uint64>(whisperGUIDpos, player->GetGUID().GetRawValue());
+            {
+                WorldPacket data(cached->first);
+                data.put<uint64>(cached->second, player->GetGUID().GetRawValue());
+                player->SendDirectMessage(&data);
                 break;
+            }
             default:
+                player->SendDirectMessage(&cached->first);
                 break;
         }
-
-        player->SendDirectMessage(&data);
     }
 
 private:
-    std::vector<std::pair<WorldPacket*, std::size_t>* > _packetCache;
+    std::array<Optional<std::pair<WorldPacket, std::size_t>>, TOTAL_LOCALES> _packetCache;
     Builder const& _builder;
     ChatMsg _msgType;
 };

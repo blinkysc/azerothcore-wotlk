@@ -48,6 +48,15 @@
 
 using namespace Acore::ChatCommands;
 
+static bool RejectIfObjectMgrSealed(ChatHandler* handler)
+{
+    if (!sObjectMgr->IsSealed())
+        return false;
+
+    handler->SendErrorMessage("ObjectMgr is sealed (read-only mode); command disabled.");
+    return true;
+}
+
 class reload_commandscript : public CommandScript
 {
 public:
@@ -193,6 +202,9 @@ public:
 
     static bool HandleReloadAllCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         HandleReloadSkillFishingBaseLevelCommand(handler);
 
         HandleReloadAllAchievementCommand(handler);
@@ -243,6 +255,9 @@ public:
 
     static bool HandleReloadAllAreaCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         //HandleReloadQuestAreaTriggersCommand(handler); -- reloaded in HandleReloadAllQuestCommand
         HandleReloadAreaTriggerTeleportCommand(handler);
         HandleReloadAreaTriggerTavernCommand(handler);
@@ -261,6 +276,9 @@ public:
 
     static bool HandleReloadAllNpcCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         HandleReloadTrainerCommand(handler);
         HandleReloadNpcVendorCommand(handler);
         HandleReloadPointsOfInterestCommand(handler);
@@ -270,6 +288,9 @@ public:
 
     static bool HandleReloadAllQuestCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         HandleReloadQuestGreetingCommand(handler);
         HandleReloadQuestAreaTriggersCommand(handler);
         HandleReloadQuestPOICommand(handler);
@@ -284,6 +305,9 @@ public:
 
     static bool HandleReloadAllScriptsCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (sScriptMgr->IsScriptScheduled())
         {
             handler->SendErrorMessage("DB scripts used currently, please attempt reload later.");
@@ -318,6 +342,9 @@ public:
 
     static bool HandleReloadAllGossipsCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         HandleReloadGossipMenuCommand(handler);
         HandleReloadGossipMenuOptionCommand(handler);
         HandleReloadPointsOfInterestCommand(handler);
@@ -326,6 +353,9 @@ public:
 
     static bool HandleReloadAllItemCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         HandleReloadPageTextsCommand(handler);
         HandleReloadItemEnchantementsCommand(handler);
         return true;
@@ -333,6 +363,9 @@ public:
 
     static bool HandleReloadAllLocalesCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         HandleReloadLocalesAchievementRewardCommand(handler);
         HandleReloadLocalesCreatureCommand(handler);
         HandleReloadLocalesCreatureTextCommand(handler);
@@ -359,6 +392,9 @@ public:
 
     static bool HandleReloadDungeonAccessCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Dungeon Access Requirement definitions...");
         sObjectMgr->LoadAccessRequirements();
         handler->SendGlobalGMSysMessage("DB tables `dungeon_access_template` AND `dungeon_access_requirements` reloaded.");
@@ -383,6 +419,9 @@ public:
 
     static bool HandleReloadAreaTriggerTavernCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Tavern Area Triggers...");
         sObjectMgr->LoadTavernAreaTriggers();
         handler->SendGlobalGMSysMessage("DB table `areatrigger_tavern` reloaded.");
@@ -391,6 +430,9 @@ public:
 
     static bool HandleReloadAreaTriggerCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Area Trigger definitions...");
         sObjectMgr->LoadAreaTriggers();
         handler->SendGlobalGMSysMessage("DB table `areatrigger` reloaded.");
@@ -399,6 +441,9 @@ public:
 
     static bool HandleReloadAreaTriggerTeleportCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Area Trigger teleport definitions...");
         sObjectMgr->LoadAreaTriggerTeleports();
         handler->SendGlobalGMSysMessage("DB table `areatrigger_teleport` reloaded.");
@@ -429,6 +474,9 @@ public:
 
     static bool HandleReloadBroadcastTextCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Broadcast texts...");
         sObjectMgr->LoadBroadcastTexts();
         sObjectMgr->LoadBroadcastTextLocales();
@@ -449,6 +497,9 @@ public:
 
     static bool HandleReloadOnKillReputationCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading creature award reputation definitions...");
         sObjectMgr->LoadReputationOnKill();
         handler->SendGlobalGMSysMessage("DB table `creature_onkill_reputation` reloaded.");
@@ -457,6 +508,9 @@ public:
 
     static bool HandleReloadCreatureTemplateCommand(ChatHandler* handler, std::string_view args)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (args.empty())
             return false;
 
@@ -495,6 +549,9 @@ public:
 
     static bool HandleReloadCreatureQuestStarterCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Loading Quests Relations... (`creature_queststarter`)");
         sObjectMgr->LoadCreatureQuestStarters();
         sPoolMgr->ReSpawnPoolQuests();
@@ -504,6 +561,9 @@ public:
 
     static bool HandleReloadLinkedRespawnCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Loading Linked Respawns... (`creature_linked_respawn`)");
         sObjectMgr->LoadLinkedRespawn();
         handler->SendGlobalGMSysMessage("DB table `creature_linked_respawn` (creature linked respawns) reloaded.");
@@ -512,6 +572,9 @@ public:
 
     static bool HandleReloadCreatureQuestEnderCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Loading Quests Relations... (`creature_questender`)");
         sObjectMgr->LoadCreatureQuestEnders();
         handler->SendGlobalGMSysMessage("DB table `creature_questender` reloaded.");
@@ -520,6 +583,9 @@ public:
 
     static bool HandleReloadGossipMenuCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading `gossip_menu` Table!");
         sObjectMgr->LoadGossipMenu();
         handler->SendGlobalGMSysMessage("DB table `gossip_menu` reloaded.");
@@ -529,6 +595,9 @@ public:
 
     static bool HandleReloadGossipMenuOptionCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading `gossip_menu_option` Table!");
         sObjectMgr->LoadGossipMenuItems();
         handler->SendGlobalGMSysMessage("DB table `gossip_menu_option` reloaded.");
@@ -538,6 +607,9 @@ public:
 
     static bool HandleReloadGOQuestStarterCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Loading Quests Relations... (`gameobject_queststarter`)");
         sObjectMgr->LoadGameobjectQuestStarters();
         sPoolMgr->ReSpawnPoolQuests();
@@ -547,6 +619,9 @@ public:
 
     static bool HandleReloadGOQuestEnderCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Loading Quests Relations... (`gameobject_questender`)");
         sObjectMgr->LoadGameobjectQuestEnders();
         handler->SendGlobalGMSysMessage("DB table `gameobject_questender` reloaded.");
@@ -555,6 +630,9 @@ public:
 
     static bool HandleReloadQuestAreaTriggersCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Quest Area Triggers...");
         sObjectMgr->LoadQuestAreaTriggers();
         handler->SendGlobalGMSysMessage("DB table `areatrigger_involvedrelation` (quest area triggers) reloaded.");
@@ -563,6 +641,9 @@ public:
 
     static bool HandleReloadQuestGreetingCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Quest Greeting ...");
         sObjectMgr->LoadQuestGreetings();
         handler->SendGlobalGMSysMessage("DB table `quest_greeting` reloaded.");
@@ -574,6 +655,9 @@ public:
 
     static bool HandleReloadQuestTemplateCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Quest Templates...");
         sObjectMgr->LoadQuests();
         handler->SendGlobalGMSysMessage("DB table `quest_template` (quest definitions) reloaded.");
@@ -606,6 +690,9 @@ public:
 
     static bool HandleReloadCreatureMovementOverrideCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Creature movement overrides...");
         sObjectMgr->LoadCreatureMovementOverrides();
         handler->SendGlobalGMSysMessage("DB table `creature_movement_override` reloaded.");
@@ -733,6 +820,9 @@ public:
 
     static bool HandleReloadModuleStringCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading module_string Table!");
         sObjectMgr->LoadModuleStrings();
         handler->SendGlobalGMSysMessage("DB table `module_string` reloaded.");
@@ -744,6 +834,9 @@ public:
 
     static bool HandleReloadAcoreStringCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading acore_string Table!");
         sObjectMgr->LoadAcoreStrings();
         handler->SendGlobalGMSysMessage("DB table `acore_string` reloaded.");
@@ -766,6 +859,9 @@ public:
 
     static bool HandleReloadTrainerCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading `trainer` Tables!");
         sObjectMgr->LoadTrainers();
         sObjectMgr->LoadCreatureDefaultTrainers();
@@ -778,6 +874,9 @@ public:
 
     static bool HandleReloadNpcVendorCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading `npc_vendor` Table!");
         sObjectMgr->LoadVendors();
         handler->SendGlobalGMSysMessage("DB table `npc_vendor` reloaded.");
@@ -794,6 +893,9 @@ public:
 
     static bool HandleReloadPointsOfInterestCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading `points_of_interest` Table!");
         sObjectMgr->LoadPointsOfInterest();
         handler->SendGlobalGMSysMessage("DB table `points_of_interest` reloaded.");
@@ -802,6 +904,9 @@ public:
 
     static bool HandleReloadQuestPOICommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Quest POI ..." );
         sObjectMgr->LoadQuestPOI();
         handler->SendGlobalGMSysMessage("DB Table `quest_poi` and `quest_poi_points` reloaded.");
@@ -810,6 +915,9 @@ public:
 
     static bool HandleReloadSpellClickSpellsCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading `npc_spellclick_spells` Table!");
         sObjectMgr->LoadNPCSpellClickSpells();
         handler->SendGlobalGMSysMessage("DB table `npc_spellclick_spells` reloaded.");
@@ -818,6 +926,9 @@ public:
 
     static bool HandleReloadReservedNameCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Reserved Names!");
         sObjectMgr->LoadReservedPlayerNamesDB();
         sObjectMgr->LoadReservedPlayerNamesDBC(); // Needed because we clear the store in LoadReservedPlayerNamesDB()
@@ -827,6 +938,9 @@ public:
 
     static bool HandleReloadProfanityNameCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Profanity Names!");
         sObjectMgr->LoadProfanityNamesFromDB();
         sObjectMgr->LoadProfanityNamesFromDBC(); // Needed because we clear the store in LoadProfanityNamesFromDB()
@@ -836,6 +950,9 @@ public:
 
     static bool HandleReloadChatFilterCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Chat Filter!");
         sObjectMgr->LoadChatFilter();
         handler->SendGlobalGMSysMessage("Chat Filter reloaded.");
@@ -844,6 +961,9 @@ public:
 
     static bool HandleReloadReputationRewardRateCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading `reputation_reward_rate` Table!" );
         sObjectMgr->LoadReputationRewardRate();
         handler->SendGlobalGMSysMessage("DB table `reputation_reward_rate` reloaded.");
@@ -852,6 +972,9 @@ public:
 
     static bool HandleReloadReputationSpilloverTemplateCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading `reputation_spillover_template` Table!" );
         sObjectMgr->LoadReputationSpilloverTemplate();
         handler->SendGlobalGMSysMessage("DB table `reputation_spillover_template` reloaded.");
@@ -885,6 +1008,9 @@ public:
 
     static bool HandleReloadSkillFishingBaseLevelCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Skill Fishing base level requirements...");
         sObjectMgr->LoadFishingBaseSkillLevel();
         handler->SendGlobalGMSysMessage("DB table `skill_fishing_base_level` (fishing base level for zone/subzone) reloaded.");
@@ -981,6 +1107,9 @@ public:
 
     static bool HandleReloadPageTextsCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Page Texts...");
         sObjectMgr->LoadPageTexts();
         handler->SendGlobalGMSysMessage("DB table `page_texts` reloaded.");
@@ -998,6 +1127,9 @@ public:
 
     static bool HandleReloadItemSetNamesCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Item set names...");
         sObjectMgr->LoadItemSetNames();
         handler->SendGlobalGMSysMessage("DB table `item_set_names` reloaded.");
@@ -1006,6 +1138,9 @@ public:
 
     static bool HandleReloadEventScriptsCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (sScriptMgr->IsScriptScheduled())
         {
             handler->SendErrorMessage("DB scripts used currently, please attempt reload later.");
@@ -1023,6 +1158,9 @@ public:
 
     static bool HandleReloadWpScriptsCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (sScriptMgr->IsScriptScheduled())
         {
             handler->SendErrorMessage("DB scripts used currently, please attempt reload later.");
@@ -1040,6 +1178,9 @@ public:
 
     static bool HandleReloadWpCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Waypoints data from 'waypoints_data'");
         sWaypointMgr->Load();
         handler->SendGlobalGMSysMessage("DB Table 'waypoint_data' reloaded.");
@@ -1049,6 +1190,9 @@ public:
 
     static bool HandleReloadSpellScriptsCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (sScriptMgr->IsScriptScheduled())
         {
             handler->SendErrorMessage("DB scripts used currently, please attempt reload later.");
@@ -1077,6 +1221,9 @@ public:
 
     static bool HandleReloadGameTeleCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Game Tele coordinates...");
 
         sObjectMgr->LoadGameTele();
@@ -1114,6 +1261,9 @@ public:
 
     static bool HandleReloadLocalesCreatureCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Creature Template Locale...");
         sObjectMgr->LoadCreatureLocales();
         handler->SendGlobalGMSysMessage("DB table `creature_template_locale` reloaded.");
@@ -1130,6 +1280,9 @@ public:
 
     static bool HandleReloadLocalesGameobjectCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Gameobject Template Locale ... ");
         sObjectMgr->LoadGameObjectLocales();
         handler->SendGlobalGMSysMessage("DB table `gameobject_template_locale` reloaded.");
@@ -1138,6 +1291,9 @@ public:
 
     static bool HandleReloadLocalesGossipMenuOptionCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Gossip Menu Option Locale ... ");
         sObjectMgr->LoadGossipMenuItemsLocales();
         handler->SendGlobalGMSysMessage("DB table `gossip_menu_option_locale` reloaded.");
@@ -1146,6 +1302,9 @@ public:
 
     static bool HandleReloadLocalesItemCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Item Template Locale ... ");
         sObjectMgr->LoadItemLocales();
         handler->SendGlobalGMSysMessage("DB table `item_template_locale` reloaded.");
@@ -1154,6 +1313,9 @@ public:
 
     static bool HandleReloadLocalesItemSetNameCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Item set name Locale... ");
         sObjectMgr->LoadItemSetNameLocales();
         handler->SendGlobalGMSysMessage("DB table `item_set_name_locale` reloaded.");
@@ -1162,6 +1324,9 @@ public:
 
     static bool HandleReloadLocalesNpcTextCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading NPC Text Locale ... ");
         sObjectMgr->LoadNpcTextLocales();
         handler->SendGlobalGMSysMessage("DB table `npc_text_locale` reloaded.");
@@ -1170,6 +1335,9 @@ public:
 
     static bool HandleReloadLocalesPageTextCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Page Text Locale ... ");
         sObjectMgr->LoadPageTextLocales();
         handler->SendGlobalGMSysMessage("DB table `page_text_locale` reloaded.");
@@ -1179,6 +1347,9 @@ public:
 
     static bool HandleReloadLocalesPointsOfInterestCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Points Of Interest Locale ... ");
         sObjectMgr->LoadPointOfInterestLocales();
         handler->SendGlobalGMSysMessage("DB table `points_of_interest_locale` reloaded.");
@@ -1187,6 +1358,9 @@ public:
 
     static bool HandleReloadLocalesQuestCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Locales Quest ... ");
         sObjectMgr->LoadQuestLocales();
         handler->SendGlobalGMSysMessage("DB table `quest_template_locale` reloaded.");
@@ -1195,6 +1369,9 @@ public:
 
     static bool HandleReloadLocalesQuestOfferRewardCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Quest Offer Reward Locale... ");
         sObjectMgr->LoadQuestOfferRewardLocale();
         handler->SendGlobalGMSysMessage("DB table `quest_offer_reward_locale` reloaded.");
@@ -1203,6 +1380,9 @@ public:
 
     static bool HandleReloadLocalesQuestRequestItemsCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Quest Request Item Locale... ");
         sObjectMgr->LoadQuestRequestItemsLocale();
         handler->SendGlobalGMSysMessage("DB table `quest_request_item_locale` reloaded.");
@@ -1211,6 +1391,9 @@ public:
 
     static bool HandleReloadMailLevelRewardCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading Player level dependent mail rewards...");
         sObjectMgr->LoadMailLevelRewards();
         handler->SendGlobalGMSysMessage("DB table `mail_level_reward` reloaded.");
@@ -1269,6 +1452,9 @@ public:
 
     static bool HandleReloadVehicleAccessoryCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading vehicle_accessory table...");
         sObjectMgr->LoadVehicleAccessories();
         handler->SendGlobalGMSysMessage("Vehicle accessories reloaded.");
@@ -1277,6 +1463,9 @@ public:
 
     static bool HandleReloadVehicleTemplateAccessoryCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading vehicle_template_accessory table...");
         sObjectMgr->LoadVehicleTemplateAccessories();
         handler->SendGlobalGMSysMessage("Vehicle template accessories reloaded.");
@@ -1293,6 +1482,9 @@ public:
 
     static bool HandleReloadSpawnGroupCommand(ChatHandler* handler)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         LOG_INFO("server.loading", "Reloading spawn_group_template and spawn_group tables...");
         sObjectMgr->LoadSpawnGroupTemplates();
         sObjectMgr->LoadSpawnGroups();

@@ -25,6 +25,7 @@
 #include "GameTime.h"
 #include "IPLocation.h"
 #include "Opcodes.h"
+#include "PacketBatcher.h"
 #include "PacketLog.h"
 #include "RBAC.h"
 #include "Random.h"
@@ -35,94 +36,43 @@
 #include "World.h"
 #include "WorldSession.h"
 #include "WorldSessionMgr.h"
+#include "WorldSocketMgr.h"
+#include <algorithm>
 #include <chrono>
+#include <limits>
 #include <list>
 #include <memory>
-#include <zlib.h>
 
 using boost::asio::ip::tcp;
 
 namespace
 {
     constexpr std::size_t MIN_SERVER_PACKET_HEADER_SIZE = 4;
-}
 
-void compressBuff(void* dst, uint32* dst_size, void* src, int src_size)
-{
-    z_stream c_stream;
-
-    c_stream.zalloc = (alloc_func)0;
-    c_stream.zfree = (free_func)0;
-    c_stream.opaque = (voidpf)0;
-
-    // default Z_BEST_SPEED (1)
-    int z_res = deflateInit(&c_stream, sWorld->getIntConfig(CONFIG_COMPRESSION));
-    if (z_res != Z_OK)
+    class SendQueueBytesGuard
     {
-        LOG_ERROR("entities.object", "Can't compress update packet (zlib: deflateInit) Error code: {} ({})", z_res, zError(z_res));
-        *dst_size = 0;
-        return;
-    }
+    public:
+        SendQueueBytesGuard(std::atomic<std::size_t>& counter, std::size_t bytes) noexcept
+            : _counter(counter), _bytes(bytes), _armed(true)
+        {
+        }
 
-    c_stream.next_out = (Bytef*)dst;
-    c_stream.avail_out = *dst_size;
-    c_stream.next_in = (Bytef*)src;
-    c_stream.avail_in = (uInt)src_size;
+        ~SendQueueBytesGuard() noexcept
+        {
+            if (_armed)
+                _counter.fetch_sub(_bytes, std::memory_order_relaxed);
+        }
 
-    z_res = deflate(&c_stream, Z_NO_FLUSH);
-    if (z_res != Z_OK)
-    {
-        LOG_ERROR("entities.object", "Can't compress update packet (zlib: deflate) Error code: {} ({})", z_res, zError(z_res));
-        *dst_size = 0;
-        return;
-    }
+        SendQueueBytesGuard(SendQueueBytesGuard const&) = delete;
+        SendQueueBytesGuard& operator=(SendQueueBytesGuard const&) = delete;
 
-    if (c_stream.avail_in != 0)
-    {
-        LOG_ERROR("entities.object", "Can't compress update packet (zlib: deflate not greedy)");
-        *dst_size = 0;
-        return;
-    }
+        void Release() noexcept { _armed = false; }
 
-    z_res = deflate(&c_stream, Z_FINISH);
-    if (z_res != Z_STREAM_END)
-    {
-        LOG_ERROR("entities.object", "Can't compress update packet (zlib: deflate should report Z_STREAM_END instead {} ({})", z_res, zError(z_res));
-        *dst_size = 0;
-        return;
-    }
-
-    z_res = deflateEnd(&c_stream);
-    if (z_res != Z_OK)
-    {
-        LOG_ERROR("entities.object", "Can't compress update packet (zlib: deflateEnd) Error code: {} ({})", z_res, zError(z_res));
-        *dst_size = 0;
-        return;
-    }
-
-    *dst_size = c_stream.total_out;
-}
-
-void EncryptableAndCompressiblePacket::CompressIfNeeded()
-{
-    if (!NeedsCompression())
-        return;
-
-    uint32 pSize = size();
-
-    uint32 destsize = compressBound(pSize);
-    ByteBuffer buf(destsize + sizeof(uint32));
-    buf.resize(destsize + sizeof(uint32));
-
-    buf.put<uint32>(0, pSize);
-    compressBuff(const_cast<uint8*>(buf.contents()) + sizeof(uint32), &destsize, (void*)contents(), pSize);
-    if (destsize == 0)
-        return;
-
-    buf.resize(destsize + sizeof(uint32));
-
-    ByteBuffer::operator=(std::move(buf));
-    SetOpcode(SMSG_COMPRESSED_UPDATE_OBJECT);
+    private:
+        std::atomic<std::size_t>& _counter;
+        std::size_t _bytes;
+        bool _armed;
+    };
 }
 
 WorldSocket::WorldSocket(IoContextTcpSocket&& socket)
@@ -181,57 +131,71 @@ bool WorldSocket::Update()
         return false;
     }
 
-    EncryptableAndCompressiblePacket* queued;
+    QueuedWorldPacket* queued = nullptr;
     if (_bufferQueue.Dequeue(queued))
     {
         // Allocate buffer only when it's needed but not on every Update() call.
         MessageBuffer buffer(_sendBufferSize);
-        std::size_t currentPacketSize;
-        do
+
+        auto writeFramed = [this, &buffer](EmittedPacketView const& pkt) -> bool
         {
-            _bufferQueueBytes.fetch_sub(queued->size() + MIN_SERVER_PACKET_HEADER_SIZE, std::memory_order_relaxed);
-            queued->CompressIfNeeded();
-            ServerPktHeader header(queued->size() + 2, queued->GetOpcode());
-            if (queued->NeedsEncryption())
+            ServerPktHeader header(static_cast<uint32>(pkt.Size) + 2, pkt.Opcode);
+            if (pkt.Encrypt)
                 _authCrypt.EncryptSend(header.header, header.getHeaderLength());
 
-            currentPacketSize = queued->size() + header.getHeaderLength();
+            std::size_t const currentPacketSize = pkt.Size + header.getHeaderLength();
 
             if (buffer.GetRemainingSpace() < currentPacketSize && buffer.GetActiveSize() > 0)
             {
                 QueuePacket(std::move(buffer));
                 if (IsClosed())
-                {
-                    delete queued;
-                    Cancel();
                     return false;
-                }
 
-                buffer.Resize(_sendBufferSize);
+                buffer.Resize(std::max(_sendBufferSize, currentPacketSize));
             }
 
-            if (buffer.GetRemainingSpace() >= currentPacketSize)
+            if (buffer.GetRemainingSpace() < currentPacketSize)
             {
-                buffer.Write(header.header, header.getHeaderLength());
-                if (!queued->empty())
-                    buffer.Write(queued->contents(), queued->size());
-            }
-            else    // Single packet larger than current buffer size
-            {
-                // Resize buffer to fit current packet
+                // Single packet larger than current buffer size
                 buffer.Resize(currentPacketSize);
 
                 // Grow future buffers to current packet size if still below limit
                 if (currentPacketSize <= 65536)
                     _sendBufferSize = currentPacketSize;
-
-                buffer.Write(header.header, header.getHeaderLength());
-                if (!queued->empty())
-                    buffer.Write(queued->contents(), queued->size());
             }
+            else if (currentPacketSize > _sendBufferSize && currentPacketSize <= 65536)
+                _sendBufferSize = currentPacketSize;
 
-            delete queued;
+            buffer.Write(header.header, header.getHeaderLength());
+            if (pkt.Size > 0)
+                buffer.Write(pkt.Data, pkt.Size);
+
+            return true;
+        };
+
+        PacketBatcher& batcher = PacketBatcher::ThreadLocal();
+        batcher.Clear();
+        batcher.SetConfig(sWorldSocketMgr.GetBatcherConfig());
+
+        do
+        {
+            std::unique_ptr<QueuedWorldPacket> packet(queued);
+            _bufferQueueBytes.fetch_sub(
+                packet->Buf->Size() + MIN_SERVER_PACKET_HEADER_SIZE, std::memory_order_relaxed);
+            if (!batcher.Push(*packet->Buf, packet->Encrypt, packet->InWorld, writeFramed))
+            {
+                batcher.Clear();
+                Cancel();
+                return false;
+            }
         } while (_bufferQueue.Dequeue(queued));
+
+        if (!batcher.Flush(writeFramed))
+        {
+            batcher.Clear();
+            Cancel();
+            return false;
+        }
 
         if (buffer.GetActiveSize() > 0)
         {
@@ -566,13 +530,16 @@ void WorldSocket::SendPacketAndLogOpcode(WorldPacket const& packet)
     SendPacket(packet);
 }
 
-void WorldSocket::SendPacket(WorldPacket const& packet)
+bool WorldSocket::ReserveSendQueueBytes(std::size_t payloadSize)
 {
-    if (!IsOpen())
-        return;
+    if (payloadSize > std::numeric_limits<std::size_t>::max() - MIN_SERVER_PACKET_HEADER_SIZE)
+    {
+        CloseSocket();
+        return false;
+    }
 
     // Increment before enqueueing so Update() never subtracts before the packet is accounted for.
-    std::size_t const packetBytes = packet.size() + MIN_SERVER_PACKET_HEADER_SIZE;
+    std::size_t const packetBytes = payloadSize + MIN_SERVER_PACKET_HEADER_SIZE;
     if (_maxSendQueueBytes > 0)
     {
         std::size_t const prevBufferBytes = _bufferQueueBytes.fetch_add(packetBytes, std::memory_order_relaxed);
@@ -589,16 +556,61 @@ void WorldSocket::SendPacket(WorldPacket const& packet)
                     _maxSendQueueBytes);
 
             CloseSocket();
-            return;
+            return false;
         }
     }
     else
         _bufferQueueBytes.fetch_add(packetBytes, std::memory_order_relaxed);
 
+    return true;
+}
+
+void WorldSocket::SendPacket(WorldPacket const& packet)
+{
+    if (!IsOpen())
+        return;
+
+    if (!ReserveSendQueueBytes(packet.size()))
+        return;
+
+    SendQueueBytesGuard queueGuard(_bufferQueueBytes, packet.size() + MIN_SERVER_PACKET_HEADER_SIZE);
+
     if (sPacketLog->CanLogPacket() && IsLoggingPackets())
         sPacketLog->LogPacket(packet, SERVER_TO_CLIENT, GetRemoteIpAddress(), GetRemotePort());
 
-    _bufferQueue.Enqueue(new EncryptableAndCompressiblePacket(packet, _authCrypt.IsInitialized()));
+    auto* queued = new QueuedWorldPacket(
+        RefCountedPacketBuf::Create(packet),
+        _authCryptInitialized.load(std::memory_order_acquire),
+        _inWorld.load(std::memory_order_acquire));
+    queueGuard.Release();
+    _bufferQueue.Enqueue(queued);
+}
+
+void WorldSocket::SendPacket(RefCountedPacketBufPtr const& buf)
+{
+    if (!buf || !IsOpen())
+        return;
+
+    if (!ReserveSendQueueBytes(buf->Size()))
+        return;
+
+    SendQueueBytesGuard queueGuard(_bufferQueueBytes, buf->Size() + MIN_SERVER_PACKET_HEADER_SIZE);
+
+    if (sPacketLog->CanLogPacket() && IsLoggingPackets())
+    {
+        WorldPacket packet(buf->GetOpcode(), buf->Size());
+        if (!buf->Empty())
+            packet.append(buf->Data(), buf->Size());
+
+        sPacketLog->LogPacket(packet, SERVER_TO_CLIENT, GetRemoteIpAddress(), GetRemotePort());
+    }
+
+    auto* queued = new QueuedWorldPacket(
+        buf,
+        _authCryptInitialized.load(std::memory_order_acquire),
+        _inWorld.load(std::memory_order_acquire));
+    queueGuard.Release();
+    _bufferQueue.Enqueue(queued);
 }
 
 void WorldSocket::HandleAuthSession(WorldPacket & recvPacket)
@@ -654,8 +666,11 @@ void WorldSocket::HandleAuthSessionCallback(std::shared_ptr<ClientAuthSession> a
     // This also allows to check for possible "hack" attempts on account
 
     if (!sToCloud9Sidecar->ClusterModeEnabled())
+    {
         // even if auth credentials are bad, try using the session key we have - client cannot read auth response error without it
         _authCrypt.Init(account.SessionKey);
+        _authCryptInitialized.store(true, std::memory_order_release);
+    }
 
     // First reject the connection if packet contains invalid data or realm state doesn't allow logging in
     if (sWorld->IsClosed())

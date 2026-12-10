@@ -21,8 +21,14 @@
 #include "Common.h"
 #include "ObjectGuid.h"
 #include "SharedDefines.h"
+#include <atomic>
 #include <map>
+#include <memory>
+#include <set>
+#include <shared_mutex>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #define max_ge_check_delay DAY          // 1 day in seconds
 
@@ -90,18 +96,30 @@ struct NPCVendorEntry
     uint32 ExtendedCost;
 };
 
-class Player;
 class Creature;
+class Player;
 class Quest;
+struct CreatureData;
+struct GameObjectData;
+struct VendorItemData;
 
 class GameEventMgr
 {
 private:
     GameEventMgr();
-    ~GameEventMgr() = default;
+    ~GameEventMgr();
 
 public:
     static GameEventMgr* instance();
+
+    struct EventGridSpawns
+    {
+        std::set<ObjectGuid::LowType> Creatures;
+        std::set<ObjectGuid::LowType> GameObjects;
+    };
+
+    using EventQuestRelations = std::multimap<uint32, uint32>;
+    using EventQuestRelationBounds = std::pair<EventQuestRelations::const_iterator, EventQuestRelations::const_iterator>;
 
     typedef std::set<uint16> ActiveEvents;
     typedef std::vector<GameEventData> GameEventDataMap;
@@ -124,6 +142,17 @@ public:
     void LoadEventVendors();
     [[nodiscard]] uint32 GetHolidayEventId(uint32 holidayId) const;
     [[nodiscard]] uint8 GetHolidayMainStage(uint32 holidayId) const;
+
+    void GetActiveEventGridSpawns(uint16 mapId, uint8 spawnMode, uint32 gridId,
+        std::set<ObjectGuid::LowType>& outCreatures, std::set<ObjectGuid::LowType>& outGameObjects) const;
+    [[nodiscard]] CreatureData const* GetActiveEventCreatureOverride(ObjectGuid::LowType spawnId) const;
+    [[nodiscard]] VendorItemData const* GetActiveEventVendorItemList(uint32 entry) const;
+    bool TryGetMergedCreatureQuestRelationBounds(uint32 creatureEntry, EventQuestRelationBounds& outBounds) const;
+    bool TryGetMergedGOQuestRelationBounds(uint32 goEntry, EventQuestRelationBounds& outBounds) const;
+    void RebuildMergedCreatureQuestRelations(uint32 creatureEntry);
+    void RebuildMergedGOQuestRelations(uint32 goEntry);
+    void RebuildAllMergedQuestRelations();
+    void SweepRetiredOverlays();
 private:
     void LoadEvents();
     void LoadEventSaveData();
@@ -162,6 +191,15 @@ private:
     bool HasCreatureActiveEventExcept(ObjectGuid::LowType creature_guid, uint16 eventId);
     bool HasGameObjectActiveEventExcept(ObjectGuid::LowType go_guid, uint16 eventId);
     void SetHolidayEventTime(GameEventData& event);
+    void AddEventCreatureToGrid(ObjectGuid::LowType guid, CreatureData const* data);
+    void RemoveEventCreatureFromGrid(ObjectGuid::LowType guid, CreatureData const* data);
+    void AddEventGameobjectToGrid(ObjectGuid::LowType guid, GameObjectData const* data);
+    void RemoveEventGameobjectFromGrid(ObjectGuid::LowType guid, GameObjectData const* data);
+    void AddEventVendorItem(NPCVendorEntry const& entry, bool rebuild = true);
+    void RemoveEventVendorItem(uint32 creatureEntry, uint32 itemId, bool rebuild = true);
+    void RebuildEventVendorItemsForEntry(uint32 creatureEntry);
+
+    struct EventVendorDataHolder;
 
     typedef std::list<ObjectGuid::LowType> GuidLowList;
     typedef std::list<uint32> IdList;
@@ -195,6 +233,25 @@ private:
     bool _isSystemInit;
     GameEventSeasonalQuestsMap _gameEventSeasonalQuestsMap;
     HolidayMainStageMap _holidayMainStages;
+
+    mutable std::shared_mutex _overlayLock;
+    std::atomic<uint32> _activeEventSpawnsCount{ 0 };
+    std::atomic<uint32> _activeCreatureOverrideCount{ 0 };
+    std::atomic<uint32> _activeVendorItemCount{ 0 };
+    std::atomic<uint32> _mergedCreatureQuestCount{ 0 };
+    std::atomic<uint32> _mergedGOQuestCount{ 0 };
+
+    std::unordered_map<uint32, std::unordered_map<uint32, EventGridSpawns>> _activeEventSpawns;
+    std::unordered_map<ObjectGuid::LowType, std::unique_ptr<CreatureData>> _activeEventCreatureOverrides;
+    std::vector<std::unique_ptr<CreatureData>> _retiredCreatureOverrides;
+    std::unordered_map<uint32, std::vector<NPCVendorEntry>> _activeEventVendorEntries;
+    std::unordered_map<uint32, std::unique_ptr<EventVendorDataHolder>> _activeEventVendorItems;
+    std::vector<std::unique_ptr<EventVendorDataHolder>> _retiredVendorHolders;
+    EventQuestRelations _activeEventCreatureQuestRelations;
+    EventQuestRelations _activeEventGOQuestRelations;
+    std::unordered_map<uint32, std::unique_ptr<EventQuestRelations>> _mergedCreatureQuestRelationsByEntry;
+    std::unordered_map<uint32, std::unique_ptr<EventQuestRelations>> _mergedGOQuestRelationsByEntry;
+    std::vector<std::unique_ptr<EventQuestRelations>> _retiredQuestRelations;
 public:
     GameEventGuidMap  GameEventCreatureGuids;
     GameEventGuidMap  GameEventGameobjectGuids;

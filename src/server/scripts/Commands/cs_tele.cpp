@@ -62,6 +62,12 @@ public:
 
     static bool HandleTeleAddCommand(ChatHandler* handler, std::string const& name)
     {
+        if (sObjectMgr->IsSealed())
+        {
+            handler->SendErrorMessage("ObjectMgr is sealed (read-only mode); command disabled.");
+            return false;
+        }
+
         Player* player = handler->GetSession()->GetPlayer();
         if (!player)
             return false;
@@ -95,6 +101,12 @@ public:
 
     static bool HandleTeleDelCommand(ChatHandler* handler, GameTele const* tele)
     {
+        if (sObjectMgr->IsSealed())
+        {
+            handler->SendErrorMessage("ObjectMgr is sealed (read-only mode); command disabled.");
+            return false;
+        }
+
         if (!tele)
         {
             handler->SendErrorMessage(LANG_COMMAND_TELE_NOTFOUND);

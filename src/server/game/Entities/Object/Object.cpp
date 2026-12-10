@@ -529,6 +529,7 @@ void Object::AddToObjectUpdateIfNeeded()
 void Object::ClearUpdateMask(bool remove)
 {
     _changesMask.Clear();
+    ++_valuesVersion;
 
     if (m_objectUpdated)
     {
@@ -615,17 +616,25 @@ bool Object::_LoadIntoDataField(std::string const& data, uint32 startOffset, uin
     if (tokens.size() != count)
         return false;
 
+    bool modified = false;
     for (uint32 index = 0; index < count; ++index)
     {
         Optional<uint32> val = Acore::StringTo<uint32>(tokens[index]);
         if (!val)
         {
+            if (modified)
+                ++_valuesVersion;
+
             return false;
         }
 
         m_uint32Values[startOffset + index] = *val;
         _changesMask.SetBit(startOffset + index);
+        modified = true;
     }
+
+    if (modified)
+        ++_valuesVersion;
 
     return true;
 }
@@ -638,6 +647,7 @@ void Object::SetInt32Value(uint16 index, int32 value)
     {
         m_int32Values[index] = value;
         _changesMask.SetBit(index);
+        ++_valuesVersion;
 
         AddToObjectUpdateIfNeeded();
     }
@@ -651,6 +661,7 @@ void Object::SetUInt32Value(uint16 index, uint32 value)
     {
         m_uint32Values[index] = value;
         _changesMask.SetBit(index);
+        ++_valuesVersion;
 
         AddToObjectUpdateIfNeeded();
     }
@@ -662,6 +673,7 @@ void Object::UpdateUInt32Value(uint16 index, uint32 value)
 
     m_uint32Values[index] = value;
     _changesMask.SetBit(index);
+    ++_valuesVersion;
 }
 
 void Object::SetUInt64Value(uint16 index, uint64 value)
@@ -674,6 +686,7 @@ void Object::SetUInt64Value(uint16 index, uint64 value)
         m_uint32Values[index + 1] = PAIR64_HIPART(value);
         _changesMask.SetBit(index);
         _changesMask.SetBit(index + 1);
+        ++_valuesVersion;
 
         AddToObjectUpdateIfNeeded();
     }
@@ -688,6 +701,7 @@ bool Object::AddGuidValue(uint16 index, ObjectGuid value)
         *((ObjectGuid*)&(m_uint32Values[index])) = value;
         _changesMask.SetBit(index);
         _changesMask.SetBit(index + 1);
+        ++_valuesVersion;
 
         AddToObjectUpdateIfNeeded();
 
@@ -707,6 +721,7 @@ bool Object::RemoveGuidValue(uint16 index, ObjectGuid value)
         m_uint32Values[index + 1] = 0;
         _changesMask.SetBit(index);
         _changesMask.SetBit(index + 1);
+        ++_valuesVersion;
 
         AddToObjectUpdateIfNeeded();
 
@@ -725,6 +740,7 @@ void Object::SetGuidValue(uint16 index, ObjectGuid value)
         *((ObjectGuid*)&(m_uint32Values[index])) = value;
         _changesMask.SetBit(index);
         _changesMask.SetBit(index + 1);
+        ++_valuesVersion;
 
         AddToObjectUpdateIfNeeded();
     }
@@ -738,8 +754,18 @@ void Object::SetFloatValue(uint16 index, float value)
     {
         m_floatValues[index] = value;
         _changesMask.SetBit(index);
+        ++_valuesVersion;
 
         AddToObjectUpdateIfNeeded();
+
+        if (IsInWorld() &&
+            ((index == OBJECT_FIELD_SCALE_X && isType(TYPEMASK_UNIT | TYPEMASK_GAMEOBJECT | TYPEMASK_DYNAMICOBJECT | TYPEMASK_CORPSE)) ||
+             (index == UNIT_FIELD_COMBATREACH && IsUnit())))
+        {
+            WorldObject* worldObj = static_cast<WorldObject*>(this);
+            if (Map* map = worldObj->FindMap())
+                map->RefreshSpatialEntityFlags(worldObj);
+        }
     }
 }
 
@@ -758,6 +784,7 @@ void Object::SetByteValue(uint16 index, uint8 offset, uint8 value)
         m_uint32Values[index] &= ~uint32(uint32(0xFF) << (offset * 8));
         m_uint32Values[index] |= uint32(uint32(value) << (offset * 8));
         _changesMask.SetBit(index);
+        ++_valuesVersion;
 
         AddToObjectUpdateIfNeeded();
     }
@@ -778,6 +805,7 @@ void Object::SetUInt16Value(uint16 index, uint8 offset, uint16 value)
         m_uint32Values[index] &= ~uint32(uint32(0xFFFF) << (offset * 16));
         m_uint32Values[index] |= uint32(uint32(value) << (offset * 16));
         _changesMask.SetBit(index);
+        ++_valuesVersion;
 
         AddToObjectUpdateIfNeeded();
     }
@@ -841,6 +869,7 @@ void Object::SetFlag(uint16 index, uint32 newFlag)
     {
         m_uint32Values[index] = newval;
         _changesMask.SetBit(index);
+        ++_valuesVersion;
 
         AddToObjectUpdateIfNeeded();
     }
@@ -858,6 +887,7 @@ void Object::RemoveFlag(uint16 index, uint32 oldFlag)
     {
         m_uint32Values[index] = newval;
         _changesMask.SetBit(index);
+        ++_valuesVersion;
 
         AddToObjectUpdateIfNeeded();
     }
@@ -911,6 +941,7 @@ void Object::SetByteFlag(uint16 index, uint8 offset, uint8 newFlag)
     {
         m_uint32Values[index] |= uint32(uint32(newFlag) << (offset * 8));
         _changesMask.SetBit(index);
+        ++_valuesVersion;
 
         AddToObjectUpdateIfNeeded();
     }
@@ -930,6 +961,7 @@ void Object::RemoveByteFlag(uint16 index, uint8 offset, uint8 oldFlag)
     {
         m_uint32Values[index] &= ~uint32(uint32(oldFlag) << (offset * 8));
         _changesMask.SetBit(index);
+        ++_valuesVersion;
 
         AddToObjectUpdateIfNeeded();
     }
@@ -1130,6 +1162,10 @@ void WorldObject::SetVisibilityDistanceOverride(VisibilityDistanceType type)
 
     // Finally, add to new visibility override containers
     AddToMapVisibilityOverrideContainers();
+
+    if (IsInWorld())
+        if (Map* map = FindMap())
+            map->RefreshSpatialEntityFlags(this);
 }
 
 void WorldObject::RemoveFromMapVisibilityOverrideContainers()
@@ -1215,7 +1251,66 @@ void WorldObject::ProcessPositionDataChanged(PositionFullTerrainStatus const& da
             GetMap()->RemoveWorldObjectFromZoneWideVisibleMap(oldZoneId, this);
             GetMap()->AddWorldObjectToZoneWideVisibleMap(_zoneId, this);
         }
+
+        if (IsInWorld())
+            if (Map* map = FindMap())
+                map->RefreshSpatialEntityFlags(this);
     }
+}
+
+void WorldObject::SyncSpatialPosition()
+{
+    if (IsInWorld())
+        if (Map* map = FindMap())
+            map->UpdateSpatialEntityPosition(this);
+}
+
+void WorldObject::Relocate(float x, float y)
+{
+    Position::Relocate(x, y);
+    SyncSpatialPosition();
+}
+
+void WorldObject::Relocate(float x, float y, float z)
+{
+    Position::Relocate(x, y, z);
+    SyncSpatialPosition();
+}
+
+void WorldObject::Relocate(float x, float y, float z, float orientation)
+{
+    Position::Relocate(x, y, z, orientation);
+    SyncSpatialPosition();
+}
+
+void WorldObject::Relocate(Position const& pos)
+{
+    Position::Relocate(pos);
+    SyncSpatialPosition();
+}
+
+void WorldObject::Relocate(Position const* pos)
+{
+    Position::Relocate(pos);
+    SyncSpatialPosition();
+}
+
+void WorldObject::RelocatePolarOffset(float angle, float dist, float z)
+{
+    Position::RelocatePolarOffset(angle, dist, z);
+    SyncSpatialPosition();
+}
+
+void WorldObject::RelocateOffset(Position const& offset)
+{
+    Position::RelocateOffset(offset);
+    SyncSpatialPosition();
+}
+
+void WorldObject::SetOrientation(float orientation)
+{
+    Position::SetOrientation(orientation);
+    SyncSpatialPosition();
 }
 
 void WorldObject::AddToWorld()
@@ -1226,12 +1321,18 @@ void WorldObject::AddToWorld()
 
     if (IsZoneWideVisible())
         GetMap()->AddWorldObjectToZoneWideVisibleMap(_zoneId, this);
+
+    if (Map* map = FindMap())
+        map->RegisterSpatialEntity(this);
 }
 
 void WorldObject::RemoveFromWorld()
 {
     if (!IsInWorld())
         return;
+
+    if (Map* map = FindMap())
+        map->UnregisterSpatialEntity(this);
 
     RemoveFromMapVisibilityOverrideContainers();
 
@@ -2163,6 +2264,7 @@ void WorldObject::SendPlayMusic(uint32 Music, bool OnlySelf)
 void Object::ForceValuesUpdateAtIndex(uint32 i)
 {
     _changesMask.SetBit(i);
+    ++_valuesVersion;
     AddToObjectUpdateIfNeeded();
 }
 
@@ -3014,8 +3116,14 @@ void WorldObject::SetPhaseMask(uint32 newPhaseMask, bool update)
     sScriptMgr->OnBeforeWorldObjectSetPhaseMask(this, m_phaseMask, newPhaseMask, m_useCombinedPhases, update);
     m_phaseMask = newPhaseMask;
 
-    if (update && IsInWorld())
-        UpdateObjectVisibility();
+    if (IsInWorld())
+    {
+        if (Map* map = FindMap())
+            map->RefreshSpatialEntityFlags(this);
+
+        if (update)
+            UpdateObjectVisibility();
+    }
 }
 
 void WorldObject::PlayDistanceSound(uint32 sound_id, Player* target /*= nullptr*/)
@@ -3070,6 +3178,9 @@ void WorldObject::DestroyForVisiblePlayers()
     if (!IsInWorld())
         return;
 
+    if (Map* map = FindMap())
+        map->RefreshSpatialEntityFlags(this);
+
     VisiblePlayersMap& visiblePlayerMap = GetObjectVisibilityContainer().GetVisiblePlayersMap();
     for (VisiblePlayersMap::iterator itr = visiblePlayerMap.begin(); itr != visiblePlayerMap.end();)
     {
@@ -3084,9 +3195,15 @@ void WorldObject::DestroyForVisiblePlayers()
 
 void WorldObject::UpdateObjectVisibility(bool /*forced*/, bool /*fromUpdate*/)
 {
-    //updates object's visibility for nearby players
+    Map* map = FindMap();
+    if (!map)
+        return;
+
+    map->RefreshSpatialEntityFlags(this);
+
+    // Updates object's visibility for nearby players
     Acore::VisibleChangesNotifier notifier(*this);
-    Cell::VisitObjects(this, notifier, GetVisibilityRange());
+    map->VisitVisibleChangesAround(*this, GetVisibilityRange(), notifier);
 }
 
 void WorldObject::AddToNotify(uint16 f)

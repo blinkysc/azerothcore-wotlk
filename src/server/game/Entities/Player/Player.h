@@ -62,6 +62,7 @@ class OutdoorPvP;
 class Pet;
 class PlayerMenu;
 class PlayerSocial;
+class RefCountedPacketBufPtr;
 class SpellCastTargets;
 class UpdateMask;
 
@@ -2264,6 +2265,7 @@ public:
     void SendInitWorldStates(uint32 zoneId, uint32 areaId);
     void SendUpdateWorldState(uint32 variable, uint32 value) const;
     void SendDirectMessage(WorldPacket const* data) const;
+    void SendDirectMessage(WorldPacket const* data, RefCountedPacketBufPtr const& sharedBuf) const;
     void SendBGWeekendWorldStates();
     void SendBattlefieldWorldStates();
 

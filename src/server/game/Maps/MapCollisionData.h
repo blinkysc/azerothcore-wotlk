@@ -19,9 +19,12 @@
 #define MAP_COLLISION_DATA_H
 
 #include "DynamicTree.h"
-#include "MapTree.h"
-#include "MMapMgr.h"
 #include "IVMapMgr.h"
+#include "MMapMgr.h"
+#include "MapTree.h"
+#include <atomic>
+#include <memory>
+#include <shared_mutex>
 
 class Map;
 
@@ -79,6 +82,9 @@ public:
     int LoadVMapTile(uint32 tileX, uint32 tileY);
     int LoadMMapTile(uint32 tileX, uint32 tileY);
 
+    void Seal();
+    [[nodiscard]] bool IsSealed() const { return _sealed.load(std::memory_order_acquire); }
+
     DynamicVMapCollisionData& GetDynamicTree() { return _dynamicVMapData; }
     DynamicVMapCollisionData const& GetDynamicTree() const { return _dynamicVMapData; }
     StaticVMapCollisionData& GetStaticTree() { return _staticVMapData; }
@@ -86,8 +92,9 @@ public:
     MMapData& GetMMapData() { return _mmapData; }
     MMapData const& GetMMapData() const { return _mmapData; }
 
-    std::shared_ptr<VMAP::StaticMapTree> const GetStaticTreeSharedPtr() const { return _staticVMapData._staticTree; }
-    std::shared_ptr<dtNavMesh> const GetMMapNavMeshSharedPtr() const { return _mmapData._navMesh; }
+    [[nodiscard]] std::shared_ptr<VMAP::StaticMapTree> GetStaticTreeSharedPtr() const { return _staticVMapData._staticTree; }
+    [[nodiscard]] std::shared_ptr<dtNavMesh> GetMMapNavMeshSharedPtr() const { return _mmapData._navMesh; }
+    [[nodiscard]] std::shared_ptr<std::shared_mutex> GetMMapNavMeshLock() const { return _navMeshLock; }
 
 private:
     Map const& _map;
@@ -95,6 +102,8 @@ private:
     DynamicVMapCollisionData _dynamicVMapData;
     StaticVMapCollisionData _staticVMapData;
     MMapData _mmapData;
+    std::shared_ptr<std::shared_mutex> _navMeshLock;
+    std::atomic<bool> _sealed{ false };
 };
 
 #endif

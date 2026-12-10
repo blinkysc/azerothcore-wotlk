@@ -16,6 +16,7 @@
  */
 
 #include "PathGenerator.h"
+#include "AsyncPathingPool.h"
 #include "Creature.h"
 #include "DetourCommon.h"
 #include "Geometry.h"
@@ -23,6 +24,11 @@
 #include "MMapMgr.h"
 #include "Map.h"
 #include "Metric.h"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <shared_mutex>
 
 // Blades Edge Arena Ropes normalization
 namespace
@@ -120,6 +126,272 @@ namespace
 
         return snapped;
     }
+
+    bool HaveTilePure(dtNavMesh const* navMesh, G3D::Vector3 const& p)
+    {
+        if (!navMesh || navMesh->getMaxTiles() <= 0)
+            return false;
+
+        dtNavMeshParams const* params = navMesh->getParams();
+        if (!params || params->tileWidth <= 0.0f || params->tileHeight <= 0.0f)
+            return false;
+
+        int tx = -1;
+        int ty = -1;
+        float point[VERTEX_SIZE] = { p.y, p.z, p.x };
+
+        navMesh->calcTileLoc(point, &tx, &ty);
+
+        if (tx < 0 || ty < 0)
+            return false;
+
+        return navMesh->getTileAt(tx, ty, 0) != nullptr;
+    }
+
+    bool InRangeYZXPure(float const* v1, float const* v2, float r, float h)
+    {
+        float const dx = v2[0] - v1[0];
+        float const dy = v2[1] - v1[1]; // elevation
+        float const dz = v2[2] - v1[2];
+        return (dx * dx + dz * dz) < r * r && std::fabs(dy) < h;
+    }
+
+    uint32 FixupCorridorPure(dtPolyRef* path, uint32 npath, uint32 maxPath, dtPolyRef const* visited, uint32 nvisited)
+    {
+        int32 furthestPath = -1;
+        int32 furthestVisited = -1;
+
+        for (int32 i = static_cast<int32>(npath) - 1; i >= 0; --i)
+        {
+            bool found = false;
+            for (int32 j = static_cast<int32>(nvisited) - 1; j >= 0; --j)
+            {
+                if (path[i] == visited[j])
+                {
+                    furthestPath = i;
+                    furthestVisited = j;
+                    found = true;
+                }
+            }
+
+            if (found)
+                break;
+        }
+
+        if (furthestPath == -1 || furthestVisited == -1)
+            return npath;
+
+        uint32 const req = nvisited - static_cast<uint32>(furthestVisited);
+        uint32 const nextIdx = static_cast<uint32>(furthestPath + 1);
+        uint32 const orig = nextIdx < npath ? nextIdx : npath;
+        uint32 size = npath > orig ? npath - orig : 0;
+        if (req + size > maxPath)
+            size = maxPath - req;
+
+        if (size)
+            std::memmove(path + req, path + orig, size * sizeof(dtPolyRef));
+
+        for (uint32 i = 0; i < req; ++i)
+            path[i] = visited[(nvisited - 1) - i];
+
+        return req + size;
+    }
+
+    bool GetSteerTargetPure(dtNavMeshQuery const* navMeshQuery, float const* startPos, float const* endPos,
+                            float minTargetDist, dtPolyRef const* path, uint32 pathSize,
+                            float* steerPos, unsigned char& steerPosFlag, dtPolyRef& steerPosRef)
+    {
+        static constexpr uint32 MAX_STEER_POINTS = 3;
+        float steerPath[MAX_STEER_POINTS * VERTEX_SIZE];
+        unsigned char steerPathFlags[MAX_STEER_POINTS];
+        dtPolyRef steerPathPolys[MAX_STEER_POINTS];
+        int nsteerPath = 0;
+        dtStatus const dtResult = navMeshQuery->findStraightPath(startPos, endPos, path, static_cast<int>(pathSize),
+            steerPath, steerPathFlags, steerPathPolys, &nsteerPath, static_cast<int>(MAX_STEER_POINTS));
+        if (nsteerPath <= 0 || dtStatusFailed(dtResult))
+            return false;
+
+        int ns = 0;
+        while (ns < nsteerPath)
+        {
+            if ((steerPathFlags[ns] & DT_STRAIGHTPATH_OFFMESH_CONNECTION) ||
+                !InRangeYZXPure(&steerPath[ns * VERTEX_SIZE], startPos, minTargetDist, 1000.0f))
+                break;
+
+            ++ns;
+        }
+
+        if (ns >= nsteerPath)
+            return false;
+
+        dtVcopy(steerPos, &steerPath[ns * VERTEX_SIZE]);
+        steerPos[1] = startPos[1];
+        steerPosFlag = steerPathFlags[ns];
+        steerPosRef = steerPathPolys[ns];
+        return true;
+    }
+
+    dtPolyRef GetPolyByLocationPure(dtNavMeshQuery const* navMeshQuery, dtQueryFilter const& filter,
+                                    float const* point, float* distance)
+    {
+        float extents[VERTEX_SIZE] = { 3.0f, 5.0f, 3.0f };
+        float closestPoint[VERTEX_SIZE] = { 0.0f, 0.0f, 0.0f };
+        dtPolyRef polyRef = INVALID_POLYREF;
+
+        if (dtStatusSucceed(navMeshQuery->findNearestPoly(point, extents, &filter, &polyRef, closestPoint)) &&
+            polyRef != INVALID_POLYREF)
+        {
+            *distance = dtVdist(closestPoint, point);
+            return polyRef;
+        }
+
+        extents[1] = 50.0f;
+        if (dtStatusSucceed(navMeshQuery->findNearestPoly(point, extents, &filter, &polyRef, closestPoint)) &&
+            polyRef != INVALID_POLYREF)
+        {
+            *distance = dtVdist(closestPoint, point);
+            return polyRef;
+        }
+
+        *distance = FLT_MAX;
+        return INVALID_POLYREF;
+    }
+
+    dtStatus FindSmoothPathPure(dtNavMesh const* navMesh, dtNavMeshQuery const* navMeshQuery,
+                                dtQueryFilter const& filter,
+                                float const* startPos, float const* endPos,
+                                dtPolyRef const* polyPath, uint32 polyPathSize,
+                                float* smoothPath, int* smoothPathSize, uint32 maxSmoothPathSize)
+    {
+        *smoothPathSize = 0;
+        if (!polyPath || polyPathSize == 0 || polyPathSize > MAX_PATH_LENGTH || maxSmoothPathSize == 0)
+            return DT_FAILURE;
+
+        uint32 nsmoothPath = 0;
+        dtPolyRef polys[MAX_PATH_LENGTH];
+        std::memcpy(polys, polyPath, sizeof(dtPolyRef) * polyPathSize);
+        uint32 npolys = polyPathSize;
+
+        float iterPos[VERTEX_SIZE];
+        float targetPos[VERTEX_SIZE];
+
+        if (polyPathSize > 1)
+        {
+            if (dtStatusFailed(navMeshQuery->closestPointOnPolyBoundary(polys[0], startPos, iterPos)))
+                return DT_FAILURE;
+
+            if (dtStatusFailed(navMeshQuery->closestPointOnPolyBoundary(polys[npolys - 1], endPos, targetPos)))
+                return DT_FAILURE;
+        }
+        else
+        {
+            dtVcopy(iterPos, startPos);
+            dtVcopy(targetPos, endPos);
+        }
+
+        dtVcopy(&smoothPath[nsmoothPath * VERTEX_SIZE], iterPos);
+        ++nsmoothPath;
+
+        while (npolys && nsmoothPath < maxSmoothPathSize)
+        {
+            float steerPos[VERTEX_SIZE];
+            unsigned char steerPosFlag = 0;
+            dtPolyRef steerPosRef = INVALID_POLYREF;
+
+            if (!GetSteerTargetPure(navMeshQuery, iterPos, targetPos, SMOOTH_PATH_SLOP, polys, npolys,
+                steerPos, steerPosFlag, steerPosRef))
+                break;
+
+            bool const endOfPath = (steerPosFlag & DT_STRAIGHTPATH_END) != 0;
+            bool const offMeshConnection = (steerPosFlag & DT_STRAIGHTPATH_OFFMESH_CONNECTION) != 0;
+
+            float delta[VERTEX_SIZE];
+            dtVsub(delta, steerPos, iterPos);
+            float len = dtMathSqrtf(dtVdot(delta, delta));
+            if (len <= 0.0f)
+                break;
+
+            if ((endOfPath || offMeshConnection) && len < SMOOTH_PATH_STEP_SIZE)
+                len = 1.0f;
+            else
+                len = SMOOTH_PATH_STEP_SIZE / len;
+
+            float moveTgt[VERTEX_SIZE];
+            dtVmad(moveTgt, iterPos, delta, len);
+
+            float result[VERTEX_SIZE];
+            static constexpr uint32 MAX_VISIT_POLY = 16;
+            dtPolyRef visited[MAX_VISIT_POLY];
+            int nvisited = 0;
+
+            if (dtStatusFailed(navMeshQuery->moveAlongSurface(
+                polys[0], iterPos, moveTgt, &filter, result, visited, &nvisited, static_cast<int>(MAX_VISIT_POLY))))
+                return DT_FAILURE;
+
+            uint32 const visitedCount = nvisited > 0 ? static_cast<uint32>(nvisited) : 0;
+            npolys = FixupCorridorPure(polys, npolys, MAX_PATH_LENGTH, visited, visitedCount);
+
+            navMeshQuery->getPolyHeight(polys[0], result, &result[1]);
+            result[1] += 0.5f;
+            dtVcopy(iterPos, result);
+
+            if (endOfPath && InRangeYZXPure(iterPos, steerPos, SMOOTH_PATH_SLOP, 1.0f))
+            {
+                dtVcopy(iterPos, targetPos);
+                if (nsmoothPath < maxSmoothPathSize)
+                {
+                    dtVcopy(&smoothPath[nsmoothPath * VERTEX_SIZE], iterPos);
+                    ++nsmoothPath;
+                }
+
+                break;
+            }
+            else if (offMeshConnection && InRangeYZXPure(iterPos, steerPos, SMOOTH_PATH_SLOP, 1.0f))
+            {
+                dtPolyRef prevRef = INVALID_POLYREF;
+                dtPolyRef polyRef = polys[0];
+                uint32 npos = 0;
+                while (npos < npolys && polyRef != steerPosRef)
+                {
+                    prevRef = polyRef;
+                    polyRef = polys[npos];
+                    ++npos;
+                }
+
+                for (uint32 i = npos; i < npolys; ++i)
+                    polys[i - npos] = polys[i];
+
+                npolys -= npos;
+
+                float connectionStartPos[VERTEX_SIZE];
+                float connectionEndPos[VERTEX_SIZE];
+                if (dtStatusSucceed(navMesh->getOffMeshConnectionPolyEndPoints(
+                    prevRef, polyRef, connectionStartPos, connectionEndPos)))
+                {
+                    if (nsmoothPath < maxSmoothPathSize)
+                    {
+                        dtVcopy(&smoothPath[nsmoothPath * VERTEX_SIZE], connectionStartPos);
+                        ++nsmoothPath;
+                    }
+
+                    dtVcopy(iterPos, connectionEndPos);
+                    if (npolys == 0 || dtStatusFailed(navMeshQuery->getPolyHeight(polys[0], iterPos, &iterPos[1])))
+                        return DT_FAILURE;
+
+                    iterPos[1] += 0.5f;
+                }
+            }
+
+            if (nsmoothPath < maxSmoothPathSize)
+            {
+                dtVcopy(&smoothPath[nsmoothPath * VERTEX_SIZE], iterPos);
+                ++nsmoothPath;
+            }
+        }
+
+        *smoothPathSize = static_cast<int>(nsmoothPath);
+        return nsmoothPath < MAX_POINT_PATH_LENGTH ? DT_SUCCESS : DT_FAILURE;
+    }
 }
 
  ////////////////// PathGenerator //////////////////
@@ -184,11 +456,473 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
     return true;
 }
 
+bool PathGenerator::SolveNavMeshPath(dtNavMesh const* navMesh,
+                                     dtNavMeshQuery const* navMeshQuery,
+                                     G3D::Vector3 const& startPos,
+                                     G3D::Vector3 const& endPos,
+                                     dtQueryFilter const& filter,
+                                     uint32 pointPathLimit,
+                                     bool useStraightPath,
+                                     bool useRaycast,
+                                     NavMeshSolveResult& outResult)
+{
+    outResult.Type = PATHFIND_NOPATH;
+    outResult.Points.clear();
+    outResult.ActualEndPosition = endPos;
+    outResult.MissingTile = false;
+    outResult.MissingPoly = false;
+
+    if (!navMesh || !navMeshQuery || navMeshQuery->getAttachedNavMesh() != navMesh)
+    {
+        outResult.MissingTile = (!navMesh || !navMeshQuery);
+        return false;
+    }
+
+    if (!Acore::IsValidMapCoord(startPos.x, startPos.y, startPos.z) ||
+        !Acore::IsValidMapCoord(endPos.x, endPos.y, endPos.z))
+        return false;
+
+    if (!HaveTilePure(navMesh, startPos) || !HaveTilePure(navMesh, endPos))
+    {
+        outResult.MissingTile = true;
+        return false;
+    }
+
+    uint32 const effectivePointLimit = std::clamp<uint32>(pointPathLimit, 2u, MAX_POINT_PATH_LENGTH);
+
+    float distToStartPoly = FLT_MAX;
+    float distToEndPoly = FLT_MAX;
+    float startPoint[VERTEX_SIZE] = { startPos.y, startPos.z, startPos.x };
+    float endPoint[VERTEX_SIZE] = { endPos.y, endPos.z, endPos.x };
+
+    dtPolyRef const startPoly = GetPolyByLocationPure(navMeshQuery, filter, startPoint, &distToStartPoly);
+    dtPolyRef const endPoly = GetPolyByLocationPure(navMeshQuery, filter, endPoint, &distToEndPoly);
+
+    if (startPoly == INVALID_POLYREF || (endPoly == INVALID_POLYREF && !useRaycast))
+    {
+        outResult.MissingPoly = true;
+        return false;
+    }
+
+    if (endPoly == INVALID_POLYREF)
+        outResult.MissingPoly = true;
+
+    bool const startFarFromPoly = distToStartPoly > 7.0f;
+    bool const endFarFromPoly = distToEndPoly > 7.0f;
+
+    uint32 pathType = PATHFIND_NORMAL;
+    auto addFarFlags = [&pathType](bool startFar, bool endFar)
+    {
+        if (startFar)
+            pathType |= PATHFIND_FARFROMPOLY_START;
+
+        if (endFar)
+            pathType |= PATHFIND_FARFROMPOLY_END;
+    };
+
+    if ((startFarFromPoly || endFarFromPoly) && endPoly != INVALID_POLYREF)
+    {
+        float closestPoint[VERTEX_SIZE];
+        if (dtStatusSucceed(navMeshQuery->closestPointOnPoly(endPoly, endPoint, closestPoint, nullptr)))
+        {
+            dtVcopy(endPoint, closestPoint);
+            outResult.ActualEndPosition = G3D::Vector3(endPoint[2], endPoint[0], endPoint[1]);
+        }
+
+        pathType = PATHFIND_INCOMPLETE;
+        addFarFlags(startFarFromPoly, endFarFromPoly);
+    }
+
+    dtPolyRef pathPolyRefs[MAX_PATH_LENGTH];
+    int polyLength = 0;
+
+    if (useRaycast)
+    {
+        float hit = 0.0f;
+        float hitNormal[VERTEX_SIZE] = { 0.0f, 0.0f, 0.0f };
+
+        dtStatus const dtResult = navMeshQuery->raycast(
+            startPoly,
+            startPoint,
+            endPoint,
+            &filter,
+            &hit,
+            hitNormal,
+            pathPolyRefs,
+            &polyLength,
+            MAX_PATH_LENGTH);
+
+        if (polyLength <= 0 || dtStatusFailed(dtResult))
+        {
+            pathType = PATHFIND_NOPATH;
+            addFarFlags(startFarFromPoly, endFarFromPoly);
+            outResult.Type = PathType(pathType);
+            return false;
+        }
+
+        if (hit != FLT_MAX)
+        {
+            float hitPos[VERTEX_SIZE];
+            hit *= 0.99f;
+            dtVlerp(hitPos, startPoint, endPoint, hit);
+
+            if (dtStatusFailed(navMeshQuery->getPolyHeight(pathPolyRefs[polyLength - 1], hitPos, &hitPos[1])))
+                navMeshQuery->closestPointOnPolyBoundary(pathPolyRefs[polyLength - 1], hitPos, hitPos);
+
+            outResult.Points.resize(2);
+            outResult.Points[0] = startPos;
+            outResult.Points[1] = G3D::Vector3(hitPos[2], hitPos[0], hitPos[1]);
+            outResult.ActualEndPosition = outResult.Points[1];
+
+            pathType = PATHFIND_INCOMPLETE;
+            addFarFlags(startFarFromPoly, false);
+            outResult.Type = PathType(pathType);
+            return true;
+        }
+
+        if (dtStatusFailed(navMeshQuery->getPolyHeight(pathPolyRefs[polyLength - 1], endPoint, &endPoint[1])))
+            navMeshQuery->closestPointOnPolyBoundary(pathPolyRefs[polyLength - 1], endPoint, endPoint);
+
+        outResult.Points.resize(2);
+        outResult.Points[0] = startPos;
+        outResult.Points[1] = G3D::Vector3(endPoint[2], endPoint[0], endPoint[1]);
+        outResult.ActualEndPosition = outResult.Points[1];
+
+        pathType = (startFarFromPoly || endFarFromPoly) ? PATHFIND_INCOMPLETE : PATHFIND_NORMAL;
+        addFarFlags(startFarFromPoly, endFarFromPoly);
+        outResult.Type = PathType(pathType);
+        return true;
+    }
+
+    if (startPoly == endPoly)
+    {
+        pathPolyRefs[0] = startPoly;
+        polyLength = 1;
+        pathType = (startFarFromPoly || endFarFromPoly) ? PATHFIND_INCOMPLETE : PATHFIND_NORMAL;
+    }
+    else
+    {
+        dtStatus const dtResult = navMeshQuery->findPath(
+            startPoly,
+            endPoly,
+            startPoint,
+            endPoint,
+            &filter,
+            pathPolyRefs,
+            &polyLength,
+            MAX_PATH_LENGTH);
+
+        if (polyLength <= 0 || dtStatusFailed(dtResult))
+        {
+            pathType = PATHFIND_NOPATH;
+            addFarFlags(startFarFromPoly, endFarFromPoly);
+            outResult.Type = PathType(pathType);
+            return false;
+        }
+
+        if (pathPolyRefs[polyLength - 1] == endPoly && !(pathType & PATHFIND_INCOMPLETE))
+            pathType = PATHFIND_NORMAL;
+        else
+            pathType = PATHFIND_INCOMPLETE;
+    }
+
+    addFarFlags(startFarFromPoly, endFarFromPoly);
+
+    float pathPoints[MAX_POINT_PATH_LENGTH * VERTEX_SIZE];
+    int pointCount = 0;
+    dtStatus dtResult = DT_FAILURE;
+
+    if (useStraightPath)
+    {
+        dtResult = navMeshQuery->findStraightPath(
+            startPoint,
+            endPoint,
+            pathPolyRefs,
+            polyLength,
+            pathPoints,
+            nullptr,
+            nullptr,
+            &pointCount,
+            static_cast<int>(effectivePointLimit));
+    }
+    else
+    {
+        dtResult = FindSmoothPathPure(
+            navMesh,
+            navMeshQuery,
+            filter,
+            startPoint,
+            endPoint,
+            pathPolyRefs,
+            static_cast<uint32>(polyLength),
+            pathPoints,
+            &pointCount,
+            effectivePointLimit);
+    }
+
+    if (polyLength == 1 && pointCount == 1)
+    {
+        dtVcopy(&pathPoints[1 * VERTEX_SIZE], endPoint);
+        ++pointCount;
+    }
+    else if (pointCount < 2 || dtStatusFailed(dtResult))
+    {
+        outResult.Type = PathType(pathType | PATHFIND_NOPATH);
+        return false;
+    }
+    else if (static_cast<uint32>(pointCount) >= effectivePointLimit)
+    {
+        outResult.Type = PathType(pathType | PATHFIND_SHORT);
+        return false;
+    }
+
+    outResult.Points.resize(static_cast<std::size_t>(pointCount));
+    for (int i = 0; i < pointCount; ++i)
+        outResult.Points[static_cast<std::size_t>(i)] = G3D::Vector3(
+            pathPoints[i * VERTEX_SIZE + 2],
+            pathPoints[i * VERTEX_SIZE],
+            pathPoints[i * VERTEX_SIZE + 1]);
+
+    outResult.ActualEndPosition = outResult.Points.back();
+    outResult.Type = PathType(pathType);
+    return true;
+}
+
+AsyncPathRequest PathGenerator::BuildAsyncRequest(float destX, float destY, float destZ, bool forceDest)
+{
+    float x, y, z;
+    _source->GetPosition(x, y, z);
+
+    return BuildAsyncRequest(x, y, z, destX, destY, destZ, forceDest);
+}
+
+AsyncPathRequest PathGenerator::BuildAsyncRequest(
+    float x, float y, float z, float destX, float destY, float destZ, bool forceDest)
+{
+    UpdateFilter();
+
+    AsyncPathRequest request;
+    request.MapId = _source->GetMapId();
+    request.InstanceId = _source->GetInstanceId();
+    request.RequesterGuid = _source->GetGUID();
+    request.NavMesh = _source->GetMap()->GetMapCollisionData().GetMMapNavMeshSharedPtr();
+    request.Start = G3D::Vector3(x, y, z);
+    request.Dest = G3D::Vector3(destX, destY, destZ);
+    request.IncludeFlags = _filter.getIncludeFlags();
+    request.ExcludeFlags = _filter.getExcludeFlags();
+    request.PointPathLimit = _pointPathLimit;
+    request.ForceDest = forceDest;
+    request.UseStraightPath = _useStraightPath;
+    request.UseRaycast = _useRaycast;
+    request.EnqueueTime = std::chrono::steady_clock::now();
+    return request;
+}
+
+bool PathGenerator::ApplyAsyncPathResult(
+    AsyncPathResult const& result, float destX, float destY, float destZ, float shortenDist)
+{
+    return ApplyAsyncPathResultImpl(result, nullptr, destX, destY, destZ, shortenDist);
+}
+
+bool PathGenerator::ApplyAsyncPathResult(
+    AsyncPathResult&& result, float destX, float destY, float destZ, float shortenDist)
+{
+    return ApplyAsyncPathResultImpl(result, &result.PathPoints, destX, destY, destZ, shortenDist);
+}
+
+bool PathGenerator::ApplyAsyncPathResultImpl(AsyncPathResult const& result, Movement::PointsArray* movablePoints,
+                                             float destX, float destY, float destZ, float shortenDist)
+{
+    if (!Acore::IsValidMapCoord(destX, destY, destZ))
+        return false;
+
+    G3D::Vector3 startPos = result.StartPosition;
+    if (!Acore::IsValidMapCoord(startPos.x, startPos.y, startPos.z))
+        _source->GetPosition(startPos.x, startPos.y, startPos.z);
+
+    G3D::Vector3 const dest(destX, destY, destZ);
+    SetStartPosition(startPos);
+    SetEndPosition(dest);
+    _forceDestination = result.ForceDest;
+    Clear();
+
+    Unit const* sourceUnit = _source->ToUnit();
+    if ((sourceUnit && sourceUnit->HasUnitState(UNIT_STATE_IGNORE_PATHFINDING)) || result.MissingTile)
+    {
+        BuildShortcut();
+        _type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
+        if (shortenDist > 0.0f)
+            ShortenPathUntilDist(dest, shortenDist);
+
+        return true;
+    }
+
+    if (result.MissingPoly)
+    {
+        BuildShortcut();
+        Creature const* creature = _source->ToCreature();
+        bool const canSwim = creature ? creature->CanSwim() : true;
+        bool const canFly = creature ? creature->CanFly() : true;
+        if (canFly || (canSwim && IsWaterPath(_pathPoints)))
+        {
+            _type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
+            if (shortenDist > 0.0f)
+                ShortenPathUntilDist(dest, shortenDist);
+
+            return true;
+        }
+
+        if (!result.UseRaycast)
+        {
+            _type = PATHFIND_NOPATH;
+            return true;
+        }
+
+        Clear();
+    }
+
+    bool const startFarFromPoly = (result.Type & PATHFIND_FARFROMPOLY_START) != 0;
+    bool const endFarFromPoly = (result.Type & PATHFIND_FARFROMPOLY_END) != 0;
+    if ((startFarFromPoly || endFarFromPoly) && sourceUnit)
+    {
+        auto liquidDataStart = _source->GetMap()->GetLiquidData(
+            _source->GetPhaseMask(), startPos.x, startPos.y, startPos.z, _source->GetCollisionHeight(), {});
+        auto liquidDataEnd = _source->GetMap()->GetLiquidData(
+            _source->GetPhaseMask(), dest.x, dest.y, dest.z, _source->GetCollisionHeight(), {});
+
+        bool const startUnderWaterEndInWater = liquidDataStart.Status == LIQUID_MAP_UNDER_WATER &&
+                                               (liquidDataEnd.Status & MAP_LIQUID_STATUS_IN_CONTACT) != 0;
+        bool const startInWaterEndUnderWater = (liquidDataStart.Status & MAP_LIQUID_STATUS_IN_CONTACT) != 0 &&
+                                               liquidDataEnd.Status == LIQUID_MAP_UNDER_WATER;
+        bool const waterPath = startUnderWaterEndInWater || startInWaterEndUnderWater;
+        bool const isWater = sourceUnit->CanSwim() && waterPath;
+
+        if (isWater || sourceUnit->CanFly() || (sourceUnit->IsFalling() && dest.z < startPos.z))
+        {
+            BuildShortcut();
+            _type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
+            AddFarFromPolyFlags(startFarFromPoly, endFarFromPoly);
+            if (shortenDist > 0.0f)
+                ShortenPathUntilDist(dest, shortenDist);
+
+            return true;
+        }
+    }
+
+    auto applyActualEndIfValid = [this, &result]()
+    {
+        if (Acore::IsValidMapCoord(
+            result.ActualEndPosition.x, result.ActualEndPosition.y, result.ActualEndPosition.z))
+            SetActualEndPosition(result.ActualEndPosition);
+    };
+
+    if (result.Type & PATHFIND_NOPATH)
+    {
+        if (!result.MissingPoly)
+            applyActualEndIfValid();
+
+        BuildShortcut();
+        _type = result.Type;
+        return true;
+    }
+
+    if (result.Type & PATHFIND_SHORT)
+    {
+        applyActualEndIfValid();
+        BuildShortcut();
+        _type = result.Type;
+        return true;
+    }
+
+    if (result.PathPoints.size() < 2)
+    {
+        applyActualEndIfValid();
+        BuildShortcut();
+        _type = PathType(result.Type | PATHFIND_NOPATH);
+        return true;
+    }
+
+    if (movablePoints)
+        _pathPoints = std::move(*movablePoints);
+    else
+        _pathPoints = result.PathPoints;
+
+    _type = result.Type;
+
+    bool slopeTooSteep = false;
+    if (_slopeCheck && !result.UseStraightPath && !result.UseRaycast && (_type & ~(PATHFIND_NOT_USING_PATH)))
+    {
+        for (std::size_t i = 1; i < _pathPoints.size(); ++i)
+        {
+            G3D::Vector3 const& prev = _pathPoints[i - 1];
+            G3D::Vector3 const& cur = _pathPoints[i];
+            if (!IsSwimmableSegment(prev.x, prev.y, prev.z, cur.x, cur.y, cur.z) &&
+                !IsWalkableClimb(prev.x, prev.y, prev.z, cur.x, cur.y, cur.z))
+            {
+                if (i == 1)
+                {
+                    BuildShortcut();
+                    _type = PathType(_type | PATHFIND_NOPATH);
+                    return true;
+                }
+
+                _pathPoints.resize(i);
+                _type = PathType(_type | PATHFIND_INCOMPLETE);
+                slopeTooSteep = true;
+                break;
+            }
+        }
+    }
+
+    NormalizePath();
+    SetActualEndPosition(_pathPoints.back());
+
+    if (!slopeTooSteep && !result.UseRaycast && _forceDestination &&
+        (!(_type & PATHFIND_NORMAL) || !InRange(GetEndPosition(), GetActualEndPosition(), 1.0f, 1.0f)))
+    {
+        if (Dist3DSqr(GetActualEndPosition(), GetEndPosition()) <
+            0.3f * Dist3DSqr(GetStartPosition(), GetEndPosition()))
+        {
+            SetActualEndPosition(GetEndPosition());
+            _pathPoints.back() = GetEndPosition();
+        }
+        else
+        {
+            SetActualEndPosition(GetEndPosition());
+            BuildShortcut();
+        }
+
+        _type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
+    }
+
+    if (shortenDist > 0.0f && _pathPoints.size() >= 2)
+        ShortenPathUntilDist(dest, shortenDist);
+
+    return true;
+}
+
+namespace
+{
+    std::shared_lock<std::shared_mutex> LockNavMeshForRead(WorldObject const* source)
+    {
+        if (!source)
+            return std::shared_lock<std::shared_mutex>();
+
+        if (Map const* map = source->FindMap())
+            if (!map->GetMapCollisionData().IsSealed())
+                if (std::shared_ptr<std::shared_mutex> const& lock = map->GetMapCollisionData().GetMMapNavMeshLock())
+                    return std::shared_lock<std::shared_mutex>(*lock);
+
+        return std::shared_lock<std::shared_mutex>();
+    }
+}
+
 dtPolyRef PathGenerator::GetPathPolyByPosition(dtPolyRef const* polyPath, uint32 polyPathSize, float const* point, float* distance) const
 {
     if (!polyPath || !polyPathSize)
         return INVALID_POLYREF;
 
+    auto const navLock = LockNavMeshForRead(_source);
     dtPolyRef nearestPoly = INVALID_POLYREF;
     float minDist = FLT_MAX;
 
@@ -231,6 +965,7 @@ dtPolyRef PathGenerator::GetPolyByLocation(float const* point, float* distance) 
     // we don't have it in our old path
     // try to get it by findNearestPoly()
     // first try with low search box
+    auto const navLock = LockNavMeshForRead(_source);
     float extents[VERTEX_SIZE] = { 3.0f, 5.0f, 3.0f };    // bounds of poly search area
     float closestPoint[VERTEX_SIZE] = { 0.0f, 0.0f, 0.0f };
     if (dtStatusSucceed(_navMeshQuery->findNearestPoly(point, extents, &_filter, &polyRef, closestPoint)) && polyRef != INVALID_POLYREF)
@@ -339,7 +1074,13 @@ void PathGenerator::BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 con
         {
             float closestPoint[VERTEX_SIZE];
             // we may want to use closestPointOnPolyBoundary instead
-            if (dtStatusSucceed(_navMeshQuery->closestPointOnPoly(endPoly, endPoint, closestPoint, nullptr)))
+            dtStatus closestStatus;
+            {
+                auto const navLock = LockNavMeshForRead(_source);
+                closestStatus = _navMeshQuery->closestPointOnPoly(endPoly, endPoint, closestPoint, nullptr);
+            }
+
+            if (dtStatusSucceed(closestStatus))
             {
                 dtVcopy(endPoint, closestPoint);
                 SetActualEndPosition(G3D::Vector3(endPoint[2], endPoint[0], endPoint[1]));
@@ -437,19 +1178,28 @@ void PathGenerator::BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 con
 
         // we need any point on our suffix start poly to generate poly-path, so we need last poly in prefix data
         float suffixEndPoint[VERTEX_SIZE];
-        if (dtStatusFailed(_navMeshQuery->closestPointOnPoly(suffixStartPoly, endPoint, suffixEndPoint, nullptr)))
+        bool suffixStartOk = false;
         {
-            // we can hit offmesh connection as last poly - closestPointOnPoly() don't like that
-            // try to recover by using prev polyref
-            --prefixPolyLength;
-            suffixStartPoly = _pathPolyRefs[prefixPolyLength - 1];
-            if (dtStatusFailed(_navMeshQuery->closestPointOnPoly(suffixStartPoly, endPoint, suffixEndPoint, nullptr)))
+            auto const navLock = LockNavMeshForRead(_source);
+            if (dtStatusSucceed(_navMeshQuery->closestPointOnPoly(suffixStartPoly, endPoint, suffixEndPoint, nullptr)))
+                suffixStartOk = true;
+            else
             {
-                // suffixStartPoly is still invalid, error state
-                BuildShortcut();
-                _type = PATHFIND_NOPATH;
-                return;
+                // we can hit offmesh connection as last poly - closestPointOnPoly() don't like that
+                // try to recover by using prev polyref
+                --prefixPolyLength;
+                suffixStartPoly = _pathPolyRefs[prefixPolyLength - 1];
+                suffixStartOk = dtStatusSucceed(
+                    _navMeshQuery->closestPointOnPoly(suffixStartPoly, endPoint, suffixEndPoint, nullptr));
             }
+        }
+
+        if (!suffixStartOk)
+        {
+            // suffixStartPoly is still invalid, error state
+            BuildShortcut();
+            _type = PATHFIND_NOPATH;
+            return;
         }
 
         // generate suffix
@@ -464,6 +1214,7 @@ void PathGenerator::BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 con
         }
         else
         {
+            auto const navLock = LockNavMeshForRead(_source);
             dtResult = _navMeshQuery->findPath(
                 suffixStartPoly,    // start polygon
                 endPoly,            // end polygon
@@ -502,16 +1253,19 @@ void PathGenerator::BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 con
             float hitNormal[3];
             memset(hitNormal, 0, sizeof(hitNormal));
 
-            dtResult = _navMeshQuery->raycast(
-                startPoly,
-                startPoint,
-                endPoint,
-                &_filter,
-                &hit,
-                hitNormal,
-                _pathPolyRefs,
-                (int*)&_polyLength,
-                MAX_PATH_LENGTH);
+            {
+                auto const navLock = LockNavMeshForRead(_source);
+                dtResult = _navMeshQuery->raycast(
+                    startPoly,
+                    startPoint,
+                    endPoint,
+                    &_filter,
+                    &hit,
+                    hitNormal,
+                    _pathPolyRefs,
+                    (int*)&_polyLength,
+                    MAX_PATH_LENGTH);
+            }
 
             if (!_polyLength || dtStatusFailed(dtResult))
             {
@@ -531,8 +1285,11 @@ void PathGenerator::BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 con
                 dtVlerp(hitPos, startPoint, endPoint, hit);
 
                 // if it fails again, clamp to poly boundary
-                if (dtStatusFailed(_navMeshQuery->getPolyHeight(_pathPolyRefs[_polyLength - 1], hitPos, &hitPos[1])))
-                    _navMeshQuery->closestPointOnPolyBoundary(_pathPolyRefs[_polyLength - 1], hitPos, hitPos);
+                {
+                    auto const navLock = LockNavMeshForRead(_source);
+                    if (dtStatusFailed(_navMeshQuery->getPolyHeight(_pathPolyRefs[_polyLength - 1], hitPos, &hitPos[1])))
+                        _navMeshQuery->closestPointOnPolyBoundary(_pathPolyRefs[_polyLength - 1], hitPos, hitPos);
+                }
 
                 _pathPoints.resize(2);
                 _pathPoints[0] = GetStartPosition();
@@ -546,8 +1303,11 @@ void PathGenerator::BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 con
             else
             {
                 // clamp to poly boundary if we fail to get the height
-                if (dtStatusFailed(_navMeshQuery->getPolyHeight(_pathPolyRefs[_polyLength - 1], endPoint, &endPoint[1])))
-                    _navMeshQuery->closestPointOnPolyBoundary(_pathPolyRefs[_polyLength - 1], endPoint, endPoint);
+                {
+                    auto const navLock = LockNavMeshForRead(_source);
+                    if (dtStatusFailed(_navMeshQuery->getPolyHeight(_pathPolyRefs[_polyLength - 1], endPoint, &endPoint[1])))
+                        _navMeshQuery->closestPointOnPolyBoundary(_pathPolyRefs[_polyLength - 1], endPoint, endPoint);
+                }
 
                 _pathPoints.resize(2);
                 _pathPoints[0] = GetStartPosition();
@@ -567,6 +1327,7 @@ void PathGenerator::BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 con
         }
         else
         {
+            auto const navLock = LockNavMeshForRead(_source);
             dtResult = _navMeshQuery->findPath(
                 startPoly,          // start polygon
                 endPoly,            // end polygon
@@ -627,6 +1388,7 @@ void PathGenerator::BuildPointPath(float const* startPoint, float const* endPoin
     }
     else if (_useStraightPath)
     {
+        auto const navLock = LockNavMeshForRead(_source);
         dtResult = _navMeshQuery->findStraightPath(
             startPoint,         // start position
             endPoint,           // end position
@@ -816,101 +1578,22 @@ NavTerrain PathGenerator::GetNavTerrain(float x, float y, float z) const
 
 bool PathGenerator::HaveTile(G3D::Vector3 const& p) const
 {
-    int tx = -1, ty = -1;
-    float point[VERTEX_SIZE] = { p.y, p.z, p.x };
-
-    _navMesh->calcTileLoc(point, &tx, &ty);
-
-    /// Workaround
-    /// For some reason, often the tx and ty variables wont get a valid value
-    /// Use this check to prevent getting negative tile coords and crashing on getTileAt
-    if (tx < 0 || ty < 0)
-        return false;
-
-    return (_navMesh->getTileAt(tx, ty, 0) != nullptr);
+    auto const navLock = LockNavMeshForRead(_source);
+    return HaveTilePure(_navMesh, p);
 }
 
 uint32 PathGenerator::FixupCorridor(dtPolyRef* path, uint32 npath, uint32 maxPath, dtPolyRef const* visited, uint32 nvisited)
 {
-    int32 furthestPath = -1;
-    int32 furthestVisited = -1;
-
-    // Find furthest common polygon.
-    for (int32 i = npath - 1; i >= 0; --i)
-    {
-        bool found = false;
-        for (int32 j = nvisited - 1; j >= 0; --j)
-        {
-            if (path[i] == visited[j])
-            {
-                furthestPath = i;
-                furthestVisited = j;
-                found = true;
-            }
-        }
-        if (found)
-            break;
-    }
-
-    // If no intersection found just return current path.
-    if (furthestPath == -1 || furthestVisited == -1)
-        return npath;
-
-    // Concatenate paths.
-
-    // Adjust beginning of the buffer to include the visited.
-    uint32 req = nvisited - furthestVisited;
-    uint32 orig = uint32(furthestPath + 1) < npath ? furthestPath + 1 : npath;
-    uint32 size = npath > orig ? npath - orig : 0;
-    if (req + size > maxPath)
-        size = maxPath - req;
-
-    if (size)
-        memmove(path + req, path + orig, size * sizeof(dtPolyRef));
-
-    // Store visited
-    for (uint32 i = 0; i < req; ++i)
-        path[i] = visited[(nvisited - 1) - i];
-
-    return req + size;
+    return FixupCorridorPure(path, npath, maxPath, visited, nvisited);
 }
 
 bool PathGenerator::GetSteerTarget(float const* startPos, float const* endPos,
     float minTargetDist, dtPolyRef const* path, uint32 pathSize,
     float* steerPos, unsigned char& steerPosFlag, dtPolyRef& steerPosRef)
 {
-    // Find steer target.
-    static const uint32 MAX_STEER_POINTS = 3;
-    float steerPath[MAX_STEER_POINTS * VERTEX_SIZE];
-    unsigned char steerPathFlags[MAX_STEER_POINTS];
-    dtPolyRef steerPathPolys[MAX_STEER_POINTS];
-    uint32 nsteerPath = 0;
-    dtStatus dtResult = _navMeshQuery->findStraightPath(startPos, endPos, path, pathSize,
-        steerPath, steerPathFlags, steerPathPolys, (int*)&nsteerPath, MAX_STEER_POINTS);
-    if (!nsteerPath || dtStatusFailed(dtResult))
-        return false;
-
-    // Find vertex far enough to steer to.
-    uint32 ns = 0;
-    while (ns < nsteerPath)
-    {
-        // Stop at Off-Mesh link or when point is further than slop away.
-        if ((steerPathFlags[ns] & DT_STRAIGHTPATH_OFFMESH_CONNECTION) ||
-            !InRangeYZX(&steerPath[ns * VERTEX_SIZE], startPos, minTargetDist, 1000.0f))
-            break;
-
-        ns++;
-    }
-    // Failed to find good point to steer to.
-    if (ns >= nsteerPath)
-        return false;
-
-    dtVcopy(steerPos, &steerPath[ns * VERTEX_SIZE]);
-    steerPos[1] = startPos[1];  // keep Z value
-    steerPosFlag = steerPathFlags[ns];
-    steerPosRef = steerPathPolys[ns];
-
-    return true;
+    auto const navLock = LockNavMeshForRead(_source);
+    return GetSteerTargetPure(_navMeshQuery, startPos, endPos, minTargetDist, path, pathSize,
+        steerPos, steerPosFlag, steerPosRef);
 }
 
 dtStatus PathGenerator::FindSmoothPath(float const* startPos, float const* endPos,
@@ -928,6 +1611,7 @@ dtStatus PathGenerator::FindSmoothPath(float const* startPos, float const* endPo
 
     if (polyPathSize > 1)
     {
+        auto const navLock = LockNavMeshForRead(_source);
         // Pick the closest points on poly border
         if (dtStatusFailed(_navMeshQuery->closestPointOnPolyBoundary(polys[0], startPos, iterPos)))
         {
@@ -983,13 +1667,27 @@ dtStatus PathGenerator::FindSmoothPath(float const* startPos, float const* endPo
         dtPolyRef visited[MAX_VISIT_POLY];
 
         uint32 nvisited = 0;
-        if (dtStatusFailed(_navMeshQuery->moveAlongSurface(polys[0], iterPos, moveTgt, &_filter, result, visited, (int*)&nvisited, MAX_VISIT_POLY)))
+        dtStatus moveStatus;
+        dtStatus heightStatus;
+        {
+            auto const navLock = LockNavMeshForRead(_source);
+            moveStatus = _navMeshQuery->moveAlongSurface(
+                polys[0], iterPos, moveTgt, &_filter, result, visited, (int*)&nvisited, MAX_VISIT_POLY);
+            if (dtStatusSucceed(moveStatus))
+            {
+                npolys = FixupCorridor(polys, npolys, MAX_PATH_LENGTH, visited, nvisited);
+                heightStatus = _navMeshQuery->getPolyHeight(polys[0], result, &result[1]);
+            }
+            else
+                heightStatus = DT_FAILURE;
+        }
+
+        if (dtStatusFailed(moveStatus))
         {
             return DT_FAILURE;
         }
-        npolys = FixupCorridor(polys, npolys, MAX_PATH_LENGTH, visited, nvisited);
 
-        if (dtStatusFailed(_navMeshQuery->getPolyHeight(polys[0], result, &result[1])))
+        if (dtStatusFailed(heightStatus))
             LOG_DEBUG("maps", "PathGenerator::FindSmoothPath: Cannot find height at position X: {} Y: {} Z: {} for {}",
                 result[2], result[0], result[1], _source->GetGUID().ToString());
         result[1] += 0.5f;
@@ -1036,18 +1734,21 @@ dtStatus PathGenerator::FindSmoothPath(float const* startPos, float const* endPo
 
             // Handle the connection.
             float connectionStartPos[VERTEX_SIZE], connectionEndPos[VERTEX_SIZE];
-            if (dtStatusSucceed(_navMesh->getOffMeshConnectionPolyEndPoints(prevRef, polyRef, connectionStartPos, connectionEndPos)))
             {
-                if (nsmoothPath < maxSmoothPathSize)
+                auto const navLock = LockNavMeshForRead(_source);
+                if (dtStatusSucceed(_navMesh->getOffMeshConnectionPolyEndPoints(prevRef, polyRef, connectionStartPos, connectionEndPos)))
                 {
-                    dtVcopy(&smoothPath[nsmoothPath * VERTEX_SIZE], connectionStartPos);
-                    nsmoothPath++;
+                    if (nsmoothPath < maxSmoothPathSize)
+                    {
+                        dtVcopy(&smoothPath[nsmoothPath * VERTEX_SIZE], connectionStartPos);
+                        nsmoothPath++;
+                    }
+                    // Move position at the other side of the off-mesh link.
+                    dtVcopy(iterPos, connectionEndPos);
+                    if (dtStatusFailed(_navMeshQuery->getPolyHeight(polys[0], iterPos, &iterPos[1])))
+                        return DT_FAILURE;
+                    iterPos[1] += 0.5f;
                 }
-                // Move position at the other side of the off-mesh link.
-                dtVcopy(iterPos, connectionEndPos);
-                if (dtStatusFailed(_navMeshQuery->getPolyHeight(polys[0], iterPos, &iterPos[1])))
-                    return DT_FAILURE;
-                iterPos[1] += 0.5f;
             }
         }
 
@@ -1119,10 +1820,7 @@ float PathGenerator::GetRequiredHeightToClimb(float x, float y, float z, float d
 
 bool PathGenerator::InRangeYZX(float const* v1, float const* v2, float r, float h) const
 {
-    const float dx = v2[0] - v1[0];
-    const float dy = v2[1] - v1[1]; // elevation
-    const float dz = v2[2] - v1[2];
-    return (dx * dx + dz * dz) < r * r && fabsf(dy) < h;
+    return InRangeYZXPure(v1, v2, r, h);
 }
 
 bool PathGenerator::InRange(G3D::Vector3 const& p1, G3D::Vector3 const& p2, float r, float h) const

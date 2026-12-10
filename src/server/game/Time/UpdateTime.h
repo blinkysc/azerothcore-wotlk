@@ -20,7 +20,9 @@
 
 #include "Define.h"
 #include "Duration.h"
+#include "StageHistogram.h"
 #include <array>
+#include <mutex>
 #include <string>
 
 constexpr auto AVG_DIFF_COUNT = 500;
@@ -71,10 +73,18 @@ public:
     void RecordUpdateTime(Milliseconds gameTimeMs, uint32 diff, uint32 sessionCount);
     void RecordUpdateTimeDuration(std::string const& text);
 
+    [[nodiscard]] TickStageProfile& GetStageProfile() { return _stageProfile; }
+    [[nodiscard]] TickStageProfile const& GetStageProfile() const { return _stageProfile; }
+    [[nodiscard]] TickStageProfile GetStageProfileSnapshot() const;
+    void RecordStage(TickStage stage, uint64 durationUs);
+    void ResetStageProfile();
+
 private:
     Milliseconds _recordUpdateTimeInverval;
     Milliseconds _recordUpdateTimeMin;
     Milliseconds _lastRecordTime;
+    mutable std::mutex _stageProfileMutex;
+    TickStageProfile _stageProfile;
 };
 
 AC_GAME_API extern WorldUpdateTime sWorldUpdateTime;

@@ -1,12 +1,30 @@
 #include "MapGridManager.h"
 #include "GridObjectLoader.h"
 #include "GridTerrainLoader.h"
+#include "Log.h"
+#include "MapTileScope.h"
 
-void MapGridManager::CreateGrid(uint16 const x, uint16 const y)
+bool MapGridManager::CreateGrid(uint16 const x, uint16 const y)
 {
     std::lock_guard<std::mutex> guard(_gridLock);
     if (IsGridCreated(x, y))
-        return;
+        return true;
+
+    MapTileScope const* scope = _tileScope.load(std::memory_order_acquire);
+    if (scope && scope->IsRestricted() && !scope->Contains(x, y))
+    {
+        if (IsValidGridCoordinates(x, y))
+        {
+            std::size_t const bit = static_cast<std::size_t>(y) * MAX_NUMBER_OF_GRIDS + x;
+            if (!_loggedOutOfScopeGrids.test(bit))
+            {
+                _loggedOutOfScopeGrids.set(bit);
+                LOG_WARN("maps", "MapGridManager::CreateGrid: rejecting out-of-scope tile [{}, {}] on map {}", x, y, _map->GetId());
+            }
+        }
+
+        return false;
+    }
 
     // If we are an instance, ensure parent map has already created the grid before proceeding.
     // Note: grid loading is locked and is safe across multiple map threads in the
@@ -14,7 +32,8 @@ void MapGridManager::CreateGrid(uint16 const x, uint16 const y)
     if (_map->GetInstanceId() != 0)
     {
         Map* parentMap = const_cast<Map*>(_map->GetParent());
-        parentMap->EnsureGridCreated(GridCoord(x, y));
+        if (!parentMap->EnsureGridCreated(GridCoord(x, y)))
+            return false;
     }
 
     std::unique_ptr<MapGridType> grid = std::make_unique<MapGridType>(x, y);
@@ -27,6 +46,7 @@ void MapGridManager::CreateGrid(uint16 const x, uint16 const y)
     _mapGrid[x][y] = std::move(grid);
 
     ++_createdGridsCount;
+    return true;
 }
 
 // Loads objects, terrain already loaded in CreateGrid
@@ -46,8 +66,12 @@ bool MapGridManager::LoadGrid(uint16 const x, uint16 const y)
     return true;
 }
 
-void MapGridManager::UnloadGrid(uint16 const x, uint16 const y)
+void MapGridManager::UnloadGrid(uint16 const x, uint16 const y, bool force)
 {
+    MapTileScope const* scope = _tileScope.load(std::memory_order_acquire);
+    if (!force && scope && scope->IsFrozen() && (!scope->IsRestricted() || scope->Contains(x, y)))
+        return;
+
     MapGridType* grid = GetGrid(x, y);
     if (!grid)
         return;
@@ -128,10 +152,21 @@ uint32 MapGridManager::GetCreatedCellsInMapCount()
 
 bool MapGridManager::IsGridsFullyCreated() const
 {
-    return _createdGridsCount == (MAX_NUMBER_OF_GRIDS * MAX_NUMBER_OF_GRIDS);
+    MapTileScope const* scope = _tileScope.load(std::memory_order_acquire);
+    uint32 const targetCount = (scope && scope->IsRestricted()) ? scope->AllowedTileCount() : (MAX_NUMBER_OF_GRIDS * MAX_NUMBER_OF_GRIDS);
+    return _createdGridsCount >= targetCount;
 }
 
 bool MapGridManager::IsGridsFullyLoaded() const
 {
-    return _loadedGridsCount == (MAX_NUMBER_OF_GRIDS * MAX_NUMBER_OF_GRIDS);
+    MapTileScope const* scope = _tileScope.load(std::memory_order_acquire);
+    uint32 const targetCount = (scope && scope->IsRestricted()) ? scope->AllowedTileCount() : (MAX_NUMBER_OF_GRIDS * MAX_NUMBER_OF_GRIDS);
+    return _loadedGridsCount >= targetCount;
+}
+
+void MapGridManager::SetTileScope(MapTileScope const* scope)
+{
+    std::lock_guard<std::mutex> guard(_gridLock);
+    _tileScope.store(scope, std::memory_order_release);
+    _loggedOutOfScopeGrids.reset();
 }

@@ -22,6 +22,7 @@
 #include "Battlefield.h"
 #include "BattlefieldMgr.h"
 #include "Battleground.h"
+#include "ByteConverter.h"
 #include "CellImpl.h"
 #include "CharacterCache.h"
 #include "CharmInfo.h"
@@ -37,6 +38,7 @@
 #include "DisableMgr.h"
 #include "DynamicVisibility.h"
 #include "Errors.h"
+#include "FrameArena.h"
 #include "GameObjectAI.h"
 #include "GameTime.h"
 #include "GridNotifiersImpl.h"
@@ -76,8 +78,11 @@
 #include "World.h"
 #include "WorldPacket.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <vector>
 
 // Speeds at Rate.MoveSpeed.NPC/Player = 1
 static constexpr std::array<float, MAX_MOVE_TYPE> DefaultMoveSpeed =
@@ -10981,6 +10986,10 @@ void Unit::SetVisible(bool x)
     else
         m_serverSideVisibility.SetValue(SERVERSIDE_VISIBILITY_GM, SEC_PLAYER);
 
+    if (IsInWorld())
+        if (Map* map = FindMap())
+            map->RefreshSpatialEntityFlags(this);
+
     UpdateObjectVisibility();
 }
 
@@ -14462,6 +14471,10 @@ bool Unit::SetCharmedBy(Unit* charmer, CharmType type, AuraApplication const* au
     // Set charmed
     charmer->SetCharm(this, true);
 
+    if (IsInWorld())
+        if (Map* map = FindMap())
+            map->RefreshSpatialEntityFlags(this);
+
     StopAttackingInvalidTarget();
 
     if (IsCreature())
@@ -14638,6 +14651,10 @@ void Unit::RemoveCharmedBy(Unit* charmer)
         LastCharmerGUID = charmer->GetGUID();
 
     charmer->SetCharm(this, false);
+
+    if (IsInWorld())
+        if (Map* map = FindMap())
+            map->RefreshSpatialEntityFlags(this);
 
     StopAttackingInvalidTarget();
 
@@ -15107,6 +15124,9 @@ void Unit::SetPhaseMask(uint32 newPhaseMask, bool update)
         return;
     }
 
+    if (Map* map = FindMap())
+        map->RefreshSpatialEntityFlags(this);
+
     for (ControlSet::const_iterator itr = m_Controlled.begin(); itr != m_Controlled.end(); )
     {
         Unit* controlled = *itr;
@@ -15136,6 +15156,9 @@ void Unit::SetPhaseMask(uint32 newPhaseMask, bool update)
 
 void Unit::UpdateObjectVisibility(bool forced, bool /*fromUpdate*/)
 {
+    if (Map* map = FindMap())
+        map->RefreshSpatialEntityFlags(this);
+
     if (!forced)
         AddToNotify(NOTIFY_VISIBILITY_CHANGED);
     else
@@ -15458,6 +15481,10 @@ void Unit::_EnterVehicle(Vehicle* vehicle, int8 seatId, AuraApplication const* a
 
     // Xinef: remove movement auras when entering vehicle (food buffs etc)
     RemoveAurasWithInterruptFlags(AURA_INTERRUPT_FLAG_TURNING | AURA_INTERRUPT_FLAG_MOVE);
+
+    if (IsInWorld())
+        if (Map* map = FindMap())
+            map->RefreshSpatialEntityFlags(this);
 }
 
 void Unit::ChangeSeat(int8 seatId, bool next)
@@ -15534,6 +15561,10 @@ void Unit::_ExitVehicle(Position const* exitPosition)
     Vehicle* vehicle = m_vehicle;
     Unit* vehicleBase = m_vehicle->GetBase();
     m_vehicle = nullptr;
+
+    if (IsInWorld())
+        if (Map* map = FindMap())
+            map->RefreshSpatialEntityFlags(this);
 
     if (!vehicleBase)
         return;
@@ -16173,7 +16204,7 @@ void Unit::ExecuteDelayedUnitRelocationEvent()
                 }
 
                 Acore::PlayerRelocationNotifier notifier(*player);
-                Cell::VisitObjects(viewPoint, notifier, player->GetSightRange());
+                player->GetMap()->VisitVisibleObjectsForPlayer(*player, viewPoint->GetPosition(), player->GetSightRange(), false, true, notifier);
                 Cell::VisitFarVisibleObjects(viewPoint, notifier, VISIBILITY_DISTANCE_GIGANTIC);
                 notifier.SendToSelf();
             }
@@ -16210,7 +16241,7 @@ void Unit::ExecuteDelayedUnitRelocationEvent()
         GetMap()->LoadGridsInRange(*player, MAX_VISIBILITY_DISTANCE);
 
         Acore::PlayerRelocationNotifier notifier(*player);
-        Cell::VisitObjects(player->GetSightPosition().GetPositionX(), player->GetSightPosition().GetPositionY(), player->GetMap(), notifier, player->GetSightRange());
+        player->GetMap()->VisitVisibleObjectsForPlayer(*player, player->GetSightPosition(), player->GetSightRange(), false, true, notifier);
         Cell::VisitFarVisibleObjects(player->GetSightPosition().GetPositionX(), player->GetSightPosition().GetPositionY(), player->GetMap(), notifier, VISIBILITY_DISTANCE_GIGANTIC);
         notifier.SendToSelf();
 
@@ -16231,8 +16262,10 @@ void Unit::ExecuteDelayedUnitRelocationEvent()
 
         unit->m_last_notify_position.Relocate(unit->GetPositionX(), unit->GetPositionY(), unit->GetPositionZ());
 
+        Map* map = unit->GetMap();
+        map->RefreshSpatialEntityFlags(unit);
         Acore::CreatureRelocationNotifier relocate(*unit);
-        Cell::VisitObjects(unit, relocate, unit->GetVisibilityRange());
+        map->VisitCreatureRelocationPlayers(*unit, unit->GetVisibilityRange(), relocate);
 
         this->AddToNotify(NOTIFY_AI_RELOCATION);
     }
@@ -16575,12 +16608,83 @@ void Unit::SendMovementHover(Player* sendTo)
     sendTo->SendDirectMessage(&data);
 }
 
-void Unit::BuildValuesUpdate(uint8 updateType, ByteBuffer* data, Player* target)
+namespace
 {
-    if (!target)
-        return;
+    constexpr std::size_t VALUES_UPDATE_STACK_SCRATCH_SIZE = 1024;
+    constexpr std::size_t VALUES_UPDATE_INLINE_FIELDS = 256;
 
-    uint32* flags = UnitUpdateFieldFlags;
+    inline void WriteUInt32LE(uint8* buf, std::size_t bufSize, std::size_t pos, uint32 value)
+    {
+        ASSERT(pos + sizeof(uint32) <= bufSize);
+        EndianConvert(value);
+        std::memcpy(buf + pos, &value, sizeof(uint32));
+    }
+
+    inline std::size_t EncodePackedGuid(uint64 guid, uint8* out)
+    {
+        out[0] = 0;
+        std::size_t size = 1;
+        for (uint8 i = 0; guid != 0; ++i)
+        {
+            if (guid & 0xFF)
+            {
+                out[0] |= uint8(1 << i);
+                out[size] = uint8(guid & 0xFF);
+                ++size;
+            }
+
+            guid >>= 8;
+        }
+
+        return size;
+    }
+
+    inline bool HasUnitPatchableFields(Unit const* unit, BuildValuesCachePosPointers const& posPointers)
+    {
+        if (posPointers.UnitFieldAuraStatePos >= 0)
+            return true;
+
+        if (posPointers.UnitDynamicFlagsPos >= 0)
+            return true;
+
+        if (posPointers.UnitFieldBytes2Pos >= 0)
+            return true;
+
+        if (posPointers.UnitFieldFactionTemplatePos >= 0)
+            return true;
+
+        if (posPointers.UnitFieldFlagsPos >= 0 && unit->HasUnitFlag(UNIT_FLAG_NOT_SELECTABLE))
+            return true;
+
+        if (unit->IsCreature() && (posPointers.UnitNPCFlagsPos >= 0 || posPointers.UnitFieldDisplayPos >= 0))
+            return true;
+
+        if (!posPointers.other.empty())
+            return true;
+
+        return false;
+    }
+
+    template<typename Builder>
+    void SendUnitTalkToVisiblePlayers(Unit* unit, Builder const& builder, float textRange)
+    {
+        Acore::LocalizedPacketCache<Builder> cache(builder);
+
+        if (Player* self = unit->ToPlayer())
+            if (WorldSession const* session = self->GetSession())
+                if (self->IsWithinDist(unit, textRange))
+                    self->SendDirectMessage(&cache.GetPacket(session->GetSessionDbLocaleIndex()));
+
+        VisiblePlayersMap const& visiblePlayers = unit->GetObjectVisibilityContainer().GetVisiblePlayersMap();
+        for (auto const& [guid, player] : visiblePlayers)
+            if (WorldSession const* session = player->GetSession())
+                if (player->IsWithinDist(unit, textRange))
+                    player->SendDirectMessage(&cache.GetPacket(session->GetSessionDbLocaleIndex()));
+    }
+}
+
+uint32 Unit::ComputeValuesVisibleFlag(Player const* target) const
+{
     uint32 visibleFlag = UF_FLAG_PUBLIC;
 
     if (target == this)
@@ -16597,54 +16701,88 @@ void Unit::BuildValuesUpdate(uint8 updateType, ByteBuffer* data, Player* target)
     if (plr && plr->IsInSameRaidWith(target))
         visibleFlag |= UF_FLAG_PARTY_MEMBER;
 
-    uint64 cacheKey = static_cast<uint64>(visibleFlag) << 8 | updateType;
+    return visibleFlag;
+}
 
-    auto cacheIt = _valuesUpdateCache.find(cacheKey);
-    if (cacheIt != _valuesUpdateCache.end())
-    {
-        int32 cachePos = static_cast<int32>(data->wpos());
-        data->append(cacheIt->second.buffer);
+uint64 Unit::GetValuesUpdateVersion() const
+{
+    return GetValuesVersion();
+}
 
-        BuildValuesCachePosPointers dataAdjustedPos = cacheIt->second.posPointers;
-        if (cachePos)
-            dataAdjustedPos.ApplyOffset(cachePos);
+void Unit::BuildUpdate(UpdateDataMapType& data_map)
+{
+    WorldObject::BuildUpdate(data_map);
+    InvalidateValuesUpdateCache();
+}
 
-        PatchValuesUpdate(*data, dataAdjustedPos, target);
+BroadcastValuesSlot const& Unit::BuildOrGetValuesUpdateSlot(uint8 updateType, uint32 visibleFlag,
+    bool hasPerCasterAuraState, bool hasHooks, FrameArena* arena)
+{
+    if (!_valuesUpdateCache)
+        _valuesUpdateCache = std::make_unique<BroadcastValuesCache>();
 
-        return;
-    }
+    uint64 const valuesVersion = GetValuesUpdateVersion();
+    uint64 const arenaId = arena ? arena->Id() : 0;
+    uint64 const arenaGen = arena ? arena->Generation() : 0;
+    if (BroadcastValuesSlot* cached = _valuesUpdateCache->Find(visibleFlag, updateType, _fieldNotifyFlags,
+            hasPerCasterAuraState, hasHooks, valuesVersion, arenaId, arenaGen))
+        return *cached;
 
-    BuildValuesCachedBuffer cacheValue(500);
-
-    ByteBuffer fieldBuffer(400);
+    BroadcastValuesSlot& slot = _valuesUpdateCache->GetSlot(visibleFlag);
+    slot.PosPointers.Reset();
 
     UpdateMask updateMask;
     updateMask.SetCount(m_valuesCount);
 
+    std::array<uint32, VALUES_UPDATE_INLINE_FIELDS> inlineFields;
+    std::vector<uint32> overflowFields;
+    std::size_t fieldCount = 0;
+
+    auto pushField = [&](uint32 val)
+    {
+        EndianConvert(val);
+        if (overflowFields.empty())
+        {
+            if (fieldCount < VALUES_UPDATE_INLINE_FIELDS)
+            {
+                inlineFields[fieldCount++] = val;
+                return;
+            }
+
+            overflowFields.reserve(VALUES_UPDATE_INLINE_FIELDS * 2);
+            overflowFields.assign(inlineFields.begin(), inlineFields.end());
+        }
+
+        overflowFields.push_back(val);
+        ++fieldCount;
+    };
+
+    uint32 const* flags = UnitUpdateFieldFlags;
     for (uint16 index = 0; index < m_valuesCount; ++index)
     {
         if (_fieldNotifyFlags & flags[index] ||
                 ((flags[index] & visibleFlag) & UF_FLAG_SPECIAL_INFO) ||
                 ((updateType == UPDATETYPE_VALUES ? _changesMask.GetBit(index) : m_uint32Values[index]) && (flags[index] & visibleFlag)) ||
-                (index == UNIT_FIELD_AURASTATE && HasFlag(UNIT_FIELD_AURASTATE, PER_CASTER_AURA_STATE_MASK)))
+                (index == UNIT_FIELD_AURASTATE && hasPerCasterAuraState))
         {
             updateMask.SetBit(index);
+            int32 const fieldPos = static_cast<int32>(fieldCount * sizeof(uint32));
 
             if (index == UNIT_NPC_FLAGS)
             {
-                cacheValue.posPointers.UnitNPCFlagsPos = int32(fieldBuffer.wpos());
-                fieldBuffer << m_uint32Values[UNIT_NPC_FLAGS];
+                slot.PosPointers.UnitNPCFlagsPos = fieldPos;
+                pushField(m_uint32Values[UNIT_NPC_FLAGS]);
             }
             else if (index == UNIT_FIELD_AURASTATE)
             {
-                cacheValue.posPointers.UnitFieldAuraStatePos = int32(fieldBuffer.wpos());
-                fieldBuffer << uint32(0); // Fill in later.
+                slot.PosPointers.UnitFieldAuraStatePos = fieldPos;
+                pushField(0); // Fill in later.
             }
             // FIXME: Some values at server stored in float format but must be sent to client in uint32 format
             else if (index >= UNIT_FIELD_BASEATTACKTIME && index <= UNIT_FIELD_RANGEDATTACKTIME)
             {
                 // convert from float to uint32 and send
-                fieldBuffer << uint32(m_floatValues[index] < 0 ? 0 : m_floatValues[index]);
+                pushField(uint32(m_floatValues[index] < 0 ? 0 : m_floatValues[index]));
             }
             // there are some float values which may be negative or can't get negative due to other checks
             else if ((index >= UNIT_FIELD_NEGSTAT0   && index <= UNIT_FIELD_NEGSTAT4) ||
@@ -16652,66 +16790,223 @@ void Unit::BuildValuesUpdate(uint8 updateType, ByteBuffer* data, Player* target)
                      (index >= UNIT_FIELD_RESISTANCEBUFFMODSNEGATIVE  && index <= (UNIT_FIELD_RESISTANCEBUFFMODSNEGATIVE + 6)) ||
                      (index >= UNIT_FIELD_POSSTAT0   && index <= UNIT_FIELD_POSSTAT4))
             {
-                fieldBuffer << uint32(m_floatValues[index]);
+                pushField(uint32(m_floatValues[index]));
             }
             // Gamemasters should be always able to select units - remove not selectable flag
             else if (index == UNIT_FIELD_FLAGS)
             {
-                cacheValue.posPointers.UnitFieldFlagsPos = int32(fieldBuffer.wpos());
-                fieldBuffer << m_uint32Values[UNIT_FIELD_FLAGS];
+                slot.PosPointers.UnitFieldFlagsPos = fieldPos;
+                pushField(m_uint32Values[UNIT_FIELD_FLAGS]);
             }
             // use modelid_a if not gm, _h if gm for CREATURE_FLAG_EXTRA_TRIGGER creatures
             else if (index == UNIT_FIELD_DISPLAYID)
             {
-                cacheValue.posPointers.UnitFieldDisplayPos = int32(fieldBuffer.wpos());
-                fieldBuffer << m_uint32Values[UNIT_FIELD_DISPLAYID];
+                slot.PosPointers.UnitFieldDisplayPos = fieldPos;
+                pushField(m_uint32Values[UNIT_FIELD_DISPLAYID]);
             }
             else if (index == UNIT_DYNAMIC_FLAGS)
             {
-                cacheValue.posPointers.UnitDynamicFlagsPos = int32(fieldBuffer.wpos());
+                slot.PosPointers.UnitDynamicFlagsPos = fieldPos;
                 uint32 dynamicFlags = m_uint32Values[UNIT_DYNAMIC_FLAGS] & ~(UNIT_DYNFLAG_TAPPED | UNIT_DYNFLAG_TAPPED_BY_PLAYER);
-                fieldBuffer << dynamicFlags;
+                pushField(dynamicFlags);
             }
             else if (index == UNIT_FIELD_BYTES_2)
             {
-                cacheValue.posPointers.UnitFieldBytes2Pos = int32(fieldBuffer.wpos());
-                fieldBuffer << m_uint32Values[index];
+                slot.PosPointers.UnitFieldBytes2Pos = fieldPos;
+                pushField(m_uint32Values[index]);
             }
             else if (index == UNIT_FIELD_FACTIONTEMPLATE)
             {
-                cacheValue.posPointers.UnitFieldFactionTemplatePos = int32(fieldBuffer.wpos());
-                fieldBuffer << m_uint32Values[index];
+                slot.PosPointers.UnitFieldFactionTemplatePos = fieldPos;
+                pushField(m_uint32Values[index]);
             }
             else
             {
-                if (sScriptMgr->ShouldTrackValuesUpdatePosByIndex(this, updateType, index))
-                    cacheValue.posPointers.other[index] = static_cast<uint32>(fieldBuffer.wpos());
+                if (hasHooks && sScriptMgr->ShouldTrackValuesUpdatePosByIndex(this, updateType, index))
+                    slot.PosPointers.other[index] = static_cast<uint32>(fieldPos);
 
                 // send in current format (float as float, uint32 as uint32)
-                fieldBuffer << m_uint32Values[index];
+                pushField(m_uint32Values[index]);
             }
         }
     }
 
-    cacheValue.buffer << uint8(updateMask.GetBlockCount());
-    updateMask.AppendToPacket(&cacheValue.buffer);
-    int32 fieldBufferPos = static_cast<int32>(cacheValue.buffer.wpos());
-    cacheValue.buffer.append(fieldBuffer);
-    cacheValue.posPointers.ApplyOffset(fieldBufferPos);
+    uint8 headerBuf[1 + 9];
+    uint8 headerSize = 0;
+    if (updateType == UPDATETYPE_VALUES)
+    {
+        headerBuf[0] = uint8(UPDATETYPE_VALUES);
+        headerSize = static_cast<uint8>(1 + EncodePackedGuid(GetGUID().GetRawValue(), headerBuf + 1));
+    }
 
-    int32 cachePos = static_cast<int32>(data->wpos());
-    data->append(cacheValue.buffer);
+    uint32 const blockCount = updateMask.GetBlockCount();
+    std::size_t const maskBytes = sizeof(UpdateMask::ClientUpdateMaskType) * blockCount;
+    std::size_t const fieldsBytes = sizeof(uint32) * fieldCount;
+    std::size_t const totalSize = headerSize + 1 + maskBytes + fieldsBytes;
 
-    BuildValuesCachePosPointers dataAdjustedPos = cacheValue.posPointers;
-    if (cachePos)
-        dataAdjustedPos.ApplyOffset(cachePos);
+    uint8* dst = nullptr;
+    if (arena)
+    {
+        dst = arena->Allocate(totalSize, alignof(uint32));
+        slot.ArenaId = arenaId;
+        slot.ArenaGeneration = arenaGen;
+        slot.ArenaData = dst;
+    }
+    else
+    {
+        slot.InlineBuffer.resize(totalSize);
+        dst = slot.InlineBuffer.data();
+        slot.ArenaId = 0;
+        slot.ArenaGeneration = 0;
+        slot.ArenaData = nullptr;
+    }
 
-    PatchValuesUpdate(*data, dataAdjustedPos, target);
+    std::size_t writePos = 0;
+    if (headerSize)
+    {
+        std::memcpy(dst, headerBuf, headerSize);
+        writePos += headerSize;
+    }
 
-    _valuesUpdateCache.insert(std::pair<uint64, BuildValuesCachedBuffer>(cacheKey, std::move(cacheValue)));
+    dst[writePos++] = static_cast<uint8>(blockCount);
+
+#if ACORE_ENDIAN == ACORE_LITTLEENDIAN
+    if (maskBytes)
+    {
+        std::memcpy(dst + writePos, updateMask.GetBlocks(), maskBytes);
+        writePos += maskBytes;
+    }
+#else
+    UpdateMask::ClientUpdateMaskType const* maskBlocks = updateMask.GetBlocks();
+    for (uint32 i = 0; i < blockCount; ++i)
+    {
+        WriteUInt32LE(dst, totalSize, writePos, maskBlocks[i]);
+        writePos += sizeof(uint32);
+    }
+#endif
+
+    if (fieldsBytes)
+    {
+        uint32 const* fieldSrc = overflowFields.empty() ? inlineFields.data() : overflowFields.data();
+        std::memcpy(dst + writePos, fieldSrc, fieldsBytes);
+    }
+
+    slot.PosPointers.ApplyOffset(static_cast<uint32>(1 + maskBytes));
+    slot.VisibleFlag = visibleFlag;
+    slot.FieldNotifyFlags = _fieldNotifyFlags;
+    slot.UpdateType = updateType;
+    slot.HeaderSize = headerSize;
+    slot.Size = totalSize;
+    slot.HasPatchableFields = HasUnitPatchableFields(this, slot.PosPointers);
+    slot.HasPerCasterAuraState = hasPerCasterAuraState;
+    slot.HasHooks = hasHooks;
+    slot.ValuesVersion = valuesVersion;
+    slot.Valid = true;
+    return slot;
 }
 
-void Unit::PatchValuesUpdate(ByteBuffer& valuesUpdateBuf, BuildValuesCachePosPointers& posPointers, Player* target)
+void Unit::BuildValuesUpdateBlockWithArena(UpdateData* data, Player* target, FrameArena& arena)
+{
+    BuildValuesUpdateBlockForObserver(data, target, &arena);
+}
+
+void Unit::BuildValuesUpdateBlockForObserver(UpdateData* data, Player* target, FrameArena* arena /*= nullptr*/)
+{
+    if (!target || !data)
+        return;
+
+    uint32 const visibleFlag = ComputeValuesVisibleFlag(target);
+    bool const hasPerCasterAuraState = HasFlag(UNIT_FIELD_AURASTATE, PER_CASTER_AURA_STATE_MASK);
+    bool const hasHooks = sScriptMgr->HasUnitValuesUpdateHooks();
+
+    BroadcastValuesSlot const& slot = BuildOrGetValuesUpdateSlot(UPDATETYPE_VALUES, visibleFlag,
+        hasPerCasterAuraState, hasHooks, arena);
+
+    if (!hasHooks && !slot.HasPatchableFields)
+    {
+        data->AddRawBlock(slot.GetData(), slot.Size);
+        return;
+    }
+
+    if (!hasHooks)
+    {
+        if (slot.Size <= VALUES_UPDATE_STACK_SCRATCH_SIZE)
+        {
+            std::array<uint8, VALUES_UPDATE_STACK_SCRATCH_SIZE> scratch;
+            std::memcpy(scratch.data(), slot.GetData(), slot.Size);
+            PatchValuesUpdateFields(scratch.data(), slot.Size, slot.PosPointers, slot.HeaderSize, target);
+            data->AddRawBlock(scratch.data(), slot.Size);
+        }
+        else
+        {
+            std::vector<uint8> scratch(slot.Size);
+            std::memcpy(scratch.data(), slot.GetData(), slot.Size);
+            PatchValuesUpdateFields(scratch.data(), slot.Size, slot.PosPointers, slot.HeaderSize, target);
+            data->AddRawBlock(scratch.data(), slot.Size);
+        }
+
+        return;
+    }
+
+    ByteBuffer buf(slot.Size);
+    buf.append(slot.GetData(), slot.Size);
+
+    BuildValuesCachePosPointers adjustedPos = slot.PosPointers;
+    if (slot.HeaderSize)
+        adjustedPos.ApplyOffset(slot.HeaderSize);
+
+    PatchValuesUpdate(buf, adjustedPos, target);
+    data->AddUpdateBlock(buf);
+}
+
+void Unit::BuildValuesUpdateForObservers(UpdateDataMapType& dataMap, FrameArena& arena)
+{
+    if (IsPlayer())
+        BuildValuesUpdateBlockForObserver(&dataMap[ToPlayer()], ToPlayer(), &arena);
+
+    VisiblePlayersMap const& visiblePlayers = GetObjectVisibilityContainer().GetVisiblePlayersMap();
+    for (auto const& [guid, player] : visiblePlayers)
+        BuildValuesUpdateBlockForObserver(&dataMap[player], player, &arena);
+
+    ClearUpdateMask(false);
+    InvalidateValuesUpdateCache();
+}
+
+void Unit::BuildValuesUpdate(uint8 updateType, ByteBuffer* data, Player* target)
+{
+    if (!target || !data)
+        return;
+
+    uint32 const visibleFlag = ComputeValuesVisibleFlag(target);
+    bool const hasPerCasterAuraState = HasFlag(UNIT_FIELD_AURASTATE, PER_CASTER_AURA_STATE_MASK);
+    bool const hasHooks = sScriptMgr->HasUnitValuesUpdateHooks();
+
+    BroadcastValuesSlot const& slot = BuildOrGetValuesUpdateSlot(updateType, visibleFlag,
+        hasPerCasterAuraState, hasHooks, nullptr);
+
+    std::size_t const cachePos = data->wpos();
+    uint8 const* payload = slot.GetData() + slot.HeaderSize;
+    std::size_t const payloadSize = slot.Size - slot.HeaderSize;
+    data->append(payload, payloadSize);
+
+    if (!hasHooks && !slot.HasPatchableFields)
+        return;
+
+    if (!hasHooks)
+    {
+        PatchValuesUpdateFields(data->contents(), data->size(), slot.PosPointers, static_cast<uint32>(cachePos), target);
+        return;
+    }
+
+    BuildValuesCachePosPointers dataAdjustedPos = slot.PosPointers;
+    if (cachePos)
+        dataAdjustedPos.ApplyOffset(static_cast<uint32>(cachePos));
+
+    PatchValuesUpdate(*data, dataAdjustedPos, target);
+}
+
+void Unit::PatchValuesUpdateFields(uint8* valuesUpdateBuf, std::size_t bufSize,
+    BuildValuesCachePosPointers const& posPointers, uint32 baseOffset, Player* target) const
 {
     Creature const* creature = ToCreature();
 
@@ -16735,21 +17030,21 @@ void Unit::PatchValuesUpdate(ByteBuffer& valuesUpdateBuf, BuildValuesCachePosPoi
         if (!target->CanSeeTrainer(creature))
             appendValue &= ~UNIT_NPC_FLAG_TRAINER;
 
-        valuesUpdateBuf.put(posPointers.UnitNPCFlagsPos, appendValue);
+        WriteUInt32LE(valuesUpdateBuf, bufSize, baseOffset + static_cast<uint32>(posPointers.UnitNPCFlagsPos), appendValue);
     }
 
     // UNIT_FIELD_AURASTATE
     if (posPointers.UnitFieldAuraStatePos >= 0)
-        valuesUpdateBuf.put(posPointers.UnitFieldAuraStatePos, uint32(BuildAuraStateUpdateForTarget(target)));
+        WriteUInt32LE(valuesUpdateBuf, bufSize, baseOffset + static_cast<uint32>(posPointers.UnitFieldAuraStatePos), uint32(BuildAuraStateUpdateForTarget(target)));
 
     // UNIT_FIELD_FLAGS
     if (posPointers.UnitFieldFlagsPos >= 0)
     {
         uint32 appendValue = m_uint32Values[UNIT_FIELD_FLAGS];
-        if (target->IsGameMaster() && target->GetSession()->IsGMAccount())
+        if (target->IsGameMaster() && target->GetSession() && target->GetSession()->IsGMAccount())
             appendValue &= ~UNIT_FLAG_NOT_SELECTABLE;
 
-        valuesUpdateBuf.put(posPointers.UnitFieldFlagsPos, appendValue);
+        WriteUInt32LE(valuesUpdateBuf, bufSize, baseOffset + static_cast<uint32>(posPointers.UnitFieldFlagsPos), appendValue);
     }
 
     // UNIT_FIELD_DISPLAYID
@@ -16771,16 +17066,22 @@ void Unit::PatchValuesUpdate(ByteBuffer& valuesUpdateBuf, BuildValuesCachePosPoi
                             break;
                         }
 
-            if (cinfo->HasFlagsExtra(CREATURE_FLAG_EXTRA_TRIGGER))
+            if (cinfo && cinfo->HasFlagsExtra(CREATURE_FLAG_EXTRA_TRIGGER))
             {
-                if (target->IsGameMaster() && target->GetSession()->IsGMAccount())
-                    displayId = cinfo->GetFirstVisibleModel()->CreatureDisplayID;
+                if (target->IsGameMaster() && target->GetSession() && target->GetSession()->IsGMAccount())
+                {
+                    if (CreatureModel const* model = cinfo->GetFirstVisibleModel())
+                        displayId = model->CreatureDisplayID;
+                }
                 else
-                    displayId = cinfo->GetFirstInvisibleModel()->CreatureDisplayID;
+                {
+                    if (CreatureModel const* model = cinfo->GetFirstInvisibleModel())
+                        displayId = model->CreatureDisplayID;
+                }
             }
         }
 
-        valuesUpdateBuf.put(posPointers.UnitFieldDisplayPos, uint32(displayId));
+        WriteUInt32LE(valuesUpdateBuf, bufSize, baseOffset + static_cast<uint32>(posPointers.UnitFieldDisplayPos), displayId);
     }
 
     // UNIT_DYNAMIC_FLAGS
@@ -16807,7 +17108,7 @@ void Unit::PatchValuesUpdate(ByteBuffer& valuesUpdateBuf, BuildValuesCachePosPoi
             if (!HasAuraTypeWithCaster(SPELL_AURA_MOD_STALKED, target->GetGUID()))
                 dynamicFlags &= ~UNIT_DYNFLAG_TRACK_UNIT;
 
-        valuesUpdateBuf.put(posPointers.UnitDynamicFlagsPos, dynamicFlags);
+        WriteUInt32LE(valuesUpdateBuf, bufSize, baseOffset + static_cast<uint32>(posPointers.UnitDynamicFlagsPos), dynamicFlags);
     }
 
     // UNIT_FIELD_BYTES_2
@@ -16819,12 +17120,14 @@ void Unit::PatchValuesUpdate(ByteBuffer& valuesUpdateBuf, BuildValuesCachePosPoi
             FactionTemplateEntry const* ft2 = target->GetFactionTemplateEntry();
             if (ft1 && ft2 && !ft1->IsFriendlyTo(*ft2))
                 // Allow targetting opposite faction in party when enabled in config
-                valuesUpdateBuf.put(posPointers.UnitFieldBytes2Pos, (m_uint32Values[UNIT_FIELD_BYTES_2] & ((UNIT_BYTE2_FLAG_SANCTUARY /*| UNIT_BYTE2_FLAG_AURAS | UNIT_BYTE2_FLAG_UNK5*/) << 8))); // this flag is at uint8 offset 1 !!
-        }// pussywizard / Callmephil
+                WriteUInt32LE(valuesUpdateBuf, bufSize, baseOffset + static_cast<uint32>(posPointers.UnitFieldBytes2Pos),
+                    (m_uint32Values[UNIT_FIELD_BYTES_2] & ((UNIT_BYTE2_FLAG_SANCTUARY /*| UNIT_BYTE2_FLAG_AURAS | UNIT_BYTE2_FLAG_UNK5*/) << 8))); // this flag is at uint8 offset 1 !!
+        }
         else if (target->IsSpectator() && target->FindMap() && target->FindMap()->IsBattleArena() &&
-                    (this->IsPlayer() || this->IsCreature() || this->IsDynamicObject()))
+                 (this->IsPlayer() || this->IsCreature() || this->IsDynamicObject()))
         {
-                valuesUpdateBuf.put(posPointers.UnitFieldBytes2Pos, (m_uint32Values[UNIT_FIELD_BYTES_2] & 0xFFFFF2FF)); // clear UNIT_BYTE2_FLAG_PVP, UNIT_BYTE2_FLAG_FFA_PVP, UNIT_BYTE2_FLAG_SANCTUARY
+            WriteUInt32LE(valuesUpdateBuf, bufSize, baseOffset + static_cast<uint32>(posPointers.UnitFieldBytes2Pos),
+                (m_uint32Values[UNIT_FIELD_BYTES_2] & 0xFFFFF2FF)); // clear UNIT_BYTE2_FLAG_PVP, UNIT_BYTE2_FLAG_FFA_PVP, UNIT_BYTE2_FLAG_SANCTUARY
         }
     }
 
@@ -16837,18 +17140,24 @@ void Unit::PatchValuesUpdate(ByteBuffer& valuesUpdateBuf, BuildValuesCachePosPoi
             FactionTemplateEntry const* ft2 = target->GetFactionTemplateEntry();
             if (ft1 && ft2 && !ft1->IsFriendlyTo(*ft2))
                 // pretend that all other HOSTILE players have own faction, to allow follow, heal, rezz (trade wont work)
-                valuesUpdateBuf.put(posPointers.UnitFieldFactionTemplatePos, uint32(target->GetFaction()));
-        }// pussywizard / Callmephil
+                WriteUInt32LE(valuesUpdateBuf, bufSize, baseOffset + static_cast<uint32>(posPointers.UnitFieldFactionTemplatePos), uint32(target->GetFaction()));
+        }
         else if (target->IsSpectator() && target->FindMap() && target->FindMap()->IsBattleArena() &&
-                    (this->IsPlayer() || this->IsCreature() || this->IsDynamicObject()))
+                 (this->IsPlayer() || this->IsCreature() || this->IsDynamicObject()))
         {
-            valuesUpdateBuf.put(posPointers.UnitFieldFactionTemplatePos, uint32(target->GetFaction()));
+            WriteUInt32LE(valuesUpdateBuf, bufSize, baseOffset + static_cast<uint32>(posPointers.UnitFieldFactionTemplatePos), uint32(target->GetFaction()));
         }
         else if (target->IsGMSpectator() && IsControlledByPlayer())
         {
-            valuesUpdateBuf.put(posPointers.UnitFieldFactionTemplatePos, uint32(target->GetFaction()));
+            WriteUInt32LE(valuesUpdateBuf, bufSize, baseOffset + static_cast<uint32>(posPointers.UnitFieldFactionTemplatePos), uint32(target->GetFaction()));
         }
     }
+}
+
+void Unit::PatchValuesUpdate(ByteBuffer& valuesUpdateBuf, BuildValuesCachePosPointers& posPointers, Player* target)
+{
+    if (!valuesUpdateBuf.empty())
+        PatchValuesUpdateFields(valuesUpdateBuf.contents(), valuesUpdateBuf.size(), posPointers, 0, target);
 
     sScriptMgr->OnPatchValuesUpdate(this, valuesUpdateBuf, posPointers, target);
 }
@@ -16996,9 +17305,7 @@ float Unit::GetCollisionHeight() const
 void Unit::Talk(std::string_view text, ChatMsg msgType, Language language, float textRange, WorldObject const* target)
 {
     Acore::CustomChatTextBuilder builder(this, msgType, text, language, target);
-    Acore::LocalizedPacketDo<Acore::CustomChatTextBuilder> localizer(builder);
-    Acore::PlayerDistWorker<Acore::LocalizedPacketDo<Acore::CustomChatTextBuilder> > worker(this, textRange, localizer);
-    Cell::VisitObjects(this, worker, textRange);
+    SendUnitTalkToVisiblePlayers(this, builder, textRange);
 }
 
 void Unit::Say(std::string_view text, Language language, WorldObject const* target /*= nullptr*/)
@@ -17047,16 +17354,15 @@ void Unit::SetVirtualItem(uint32 slot, uint32 itemId)
 
 void Unit::Talk(uint32 textId, ChatMsg msgType, float textRange, WorldObject const* target)
 {
-    if (!sObjectMgr->GetBroadcastText(textId))
+    BroadcastText const* bct = sObjectMgr->GetBroadcastText(textId);
+    if (!bct)
     {
         LOG_ERROR("entities.unit", "Unit::Talk: `broadcast_text` (ID: {}) was not found", textId);
         return;
     }
 
-    Acore::BroadcastTextBuilder builder(this, msgType, textId, getGender(), target);
-    Acore::LocalizedPacketDo<Acore::BroadcastTextBuilder> localizer(builder);
-    Acore::PlayerDistWorker<Acore::LocalizedPacketDo<Acore::BroadcastTextBuilder> > worker(this, textRange, localizer);
-    Cell::VisitObjects(this, worker, textRange);
+    Acore::BroadcastTextBuilder builder(this, msgType, textId, getGender(), target, 0, bct);
+    SendUnitTalkToVisiblePlayers(this, builder, textRange);
 }
 
 void Unit::Say(uint32 textId, WorldObject const* target /*= nullptr*/)
@@ -17187,15 +17493,7 @@ bool Unit::IsInDisallowedMountForm() const
 void Unit::SetUInt32Value(uint16 index, uint32 value)
 {
     Object::SetUInt32Value(index, value);
-
-    switch (index)
-    {
-        // Invalidating the cache on health change should fix an issue where the client sees dead NPCs when they are not.
-        // We might also need to invalidate the cache for some other fields as well.
-        case UNIT_FIELD_HEALTH:
-            InvalidateValuesUpdateCache();
-            break;
-    }
+    InvalidateValuesUpdateCache();
 }
 
 std::string Unit::GetDebugInfo() const

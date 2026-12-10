@@ -34,6 +34,15 @@ namespace
     constexpr uint32 wpEntry = VISUAL_WAYPOINT;
 }
 
+static bool RejectIfObjectMgrSealed(ChatHandler* handler)
+{
+    if (!sObjectMgr->IsSealed())
+        return false;
+
+    handler->SendErrorMessage("ObjectMgr is sealed (read-only mode); command disabled.");
+    return true;
+}
+
 class wp_commandscript : public CommandScript
 {
 public:
@@ -144,6 +153,9 @@ public:
         bool deleteFromWaypointData = false)
     {
         ASSERT(handler);
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         Map* map = handler->GetSession()->GetPlayer()->GetMap();
 
         // Copied out first: removing a creature from the world erases it from this store. Only visual waypoints:
@@ -217,6 +229,9 @@ public:
     */
     static bool HandleWpAddCommand(ChatHandler* handler, char const* args)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         // optional
         char* path_number = nullptr;
         uint32 pathid = 0;
@@ -280,6 +295,9 @@ public:
 
     static bool HandleWpLoadCommand(ChatHandler* handler, char const* args)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (!*args)
             return false;
 
@@ -359,6 +377,9 @@ public:
 
     static bool HandleWpReloadCommand(ChatHandler* handler, char const* args)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (!*args)
             return false;
 
@@ -374,6 +395,9 @@ public:
 
     static bool HandleWpUnLoadCommand(ChatHandler* handler, char const* /*args*/)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         Creature* target = handler->getSelectedCreature();
 
         if (!target)
@@ -430,6 +454,9 @@ public:
 
         if (show == "add")
         {
+            if (RejectIfObjectMgrSealed(handler))
+                return false;
+
             if (arg_id)
                 id = atoi(arg_id);
 
@@ -518,6 +545,9 @@ public:
 
         if (show == "del")
         {
+            if (RejectIfObjectMgrSealed(handler))
+                return false;
+
             if (!arg_id)
             {
                 handler->SendSysMessage("|cffff33ffERROR: Waypoint script guid not present.|r");
@@ -550,6 +580,9 @@ public:
 
         if (show == "mod")
         {
+            if (RejectIfObjectMgrSealed(handler))
+                return false;
+
             if (!arg_id)
             {
                 handler->SendSysMessage("|cffff33ffERROR: Waypoint script guid not present.|r");
@@ -687,6 +720,9 @@ public:
 
     static bool HandleWpModifyCommand(ChatHandler* handler, char const* args)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (!*args)
             return false;
 
@@ -884,6 +920,9 @@ public:
     static bool HandleWpShowCommand(ChatHandler* handler, std::string show, Optional<uint32> pathId)
     {
         if (show != "on" && show != "off" && show != "first" && show != "last" && show != "info")
+            return false;
+
+        if (show != "info" && RejectIfObjectMgrSealed(handler))
             return false;
 
         uint32 pathid = 0;

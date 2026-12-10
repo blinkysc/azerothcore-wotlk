@@ -16,16 +16,20 @@
  */
 
 #include "Corpse.h"
+#include "ByteConverter.h"
 #include "CharacterCache.h"
-#include "DBCStores.h"
 #include "Common.h"
+#include "DBCStores.h"
 #include "DatabaseEnv.h"
 #include "GameTime.h"
 #include "Log.h"
+#include "Map.h"
 #include "ObjectAccessor.h"
 #include "Player.h"
 #include "UpdateMask.h"
 #include "World.h"
+#include <array>
+#include <cstring>
 
 Corpse::Corpse(CorpseType type) : WorldObject(), m_type(type)
 {
@@ -48,6 +52,9 @@ void Corpse::AddToWorld()
         GetMap()->GetObjectsStore().Insert<Corpse>(GetGUID(), this);
 
     Object::AddToWorld();
+
+    if (Map* map = FindMap())
+        map->RegisterSpatialEntity(this);
 }
 
 void Corpse::RemoveFromWorld()
@@ -207,64 +214,154 @@ void Corpse::ResetGhostTime()
     m_time = GameTime::GetGameTime().count();
 }
 
+namespace
+{
+    struct CorpseBroadcastSlot
+    {
+        static constexpr std::size_t MaskBlocks =
+            (static_cast<std::size_t>(CORPSE_END) + UpdateMask::CLIENT_UPDATE_MASK_BITS - 1) /
+            UpdateMask::CLIENT_UPDATE_MASK_BITS;
+        static constexpr std::size_t MaxBufferSize = 1 + MaskBlocks * sizeof(UpdateMask::ClientUpdateMaskType) + CORPSE_END * sizeof(uint32);
+
+        Corpse const* ObjectPtr{nullptr};
+        ObjectGuid Guid;
+        uint32 VisibleFlag{0};
+        uint16 FieldNotifyFlags{0};
+        uint8 UpdateType{0};
+        bool Valid{false};
+        int32 Bytes1Pos{-1};
+        int32 Bytes2Pos{-1};
+
+        std::array<uint32, CORPSE_END> ValuesSnapshot{};
+        std::array<UpdateMask::ClientUpdateMaskType, MaskBlocks> ChangesMaskWords{};
+
+        std::array<uint8, MaxBufferSize> Buffer{};
+        std::size_t Size{0};
+    };
+
+    inline void WriteCorpseUInt32LE(uint8* buf, std::size_t pos, uint32 val)
+    {
+        EndianConvert(val);
+        std::memcpy(buf + pos, &val, sizeof(uint32));
+    }
+}
+
 void Corpse::BuildValuesUpdate(uint8 updateType, ByteBuffer* data, Player* target)
 {
-    if (!target)
+    if (!target || !data)
         return;
 
-    ByteBuffer fieldBuffer;
-    UpdateMask updateMask;
-    updateMask.SetCount(m_valuesCount);
+    ASSERT(m_valuesCount == CORPSE_END);
 
     uint32* flags = nullptr;
-    uint32 visibleFlag = GetUpdateFieldData(target, flags);
+    uint32 const visibleFlag = GetUpdateFieldData(target, flags);
 
-    for (uint16 index = 0; index < m_valuesCount; ++index)
+    thread_local std::array<CorpseBroadcastSlot, 2> s_corpseValuesCache{};
+    CorpseBroadcastSlot& slot = s_corpseValuesCache[(visibleFlag & UF_FLAG_OWNER) ? 1 : 0];
+    UpdateMask::ClientUpdateMaskType const* maskBlocks = _changesMask.GetBlocks();
+
+    bool const cacheHit = slot.Valid &&
+        slot.ObjectPtr == this &&
+        slot.Guid == GetGUID() &&
+        slot.UpdateType == updateType &&
+        slot.VisibleFlag == visibleFlag &&
+        slot.FieldNotifyFlags == _fieldNotifyFlags &&
+        std::memcmp(slot.ChangesMaskWords.data(), maskBlocks, sizeof(UpdateMask::ClientUpdateMaskType) * CorpseBroadcastSlot::MaskBlocks) == 0 &&
+        std::memcmp(slot.ValuesSnapshot.data(), m_uint32Values, sizeof(uint32) * CORPSE_END) == 0;
+
+    if (!cacheHit)
     {
-        if (_fieldNotifyFlags & flags[index] || ((updateType == UPDATETYPE_VALUES ? _changesMask.GetBit(index) : m_uint32Values[index]) && (flags[index] & visibleFlag)))
+        UpdateMask updateMask;
+        updateMask.SetCount(m_valuesCount);
+
+        std::array<uint32, CORPSE_END> fieldValues{};
+        std::size_t fieldCount = 0;
+        int32 bytes1FieldOffset = -1;
+        int32 bytes2FieldOffset = -1;
+
+        for (uint16 index = 0; index < m_valuesCount; ++index)
         {
-            updateMask.SetBit(index);
-
-            if (index == CORPSE_FIELD_BYTES_1 || index == CORPSE_FIELD_BYTES_2)
+            if (_fieldNotifyFlags & flags[index] || ((updateType == UPDATETYPE_VALUES ? _changesMask.GetBit(index) : m_uint32Values[index]) && (flags[index] & visibleFlag)))
             {
-                Player* owner = ObjectAccessor::GetPlayer(*this, GetOwnerGUID());
-                if (owner && owner != target && sWorld->getBoolConfig(CONFIG_ALLOW_TWO_SIDE_INTERACTION_GROUP) && owner->IsInRaidWith(target) && owner->GetTeamId() != target->GetTeamId())
-                {
-                    uint32 playerBytes = target->GetUInt32Value(PLAYER_BYTES);
-                    uint32 playerBytes2 = target->GetUInt32Value(PLAYER_BYTES_2);
+                updateMask.SetBit(index);
+                int32 const fieldPos = static_cast<int32>(fieldCount * sizeof(uint32));
 
-                    uint8 race = target->getRace();
-                    uint8 skin = (uint8)(playerBytes);
-                    uint8 face = (uint8)(playerBytes >> 8);
-                    uint8 hairstyle = (uint8)(playerBytes >> 16);
-                    uint8 haircolor = (uint8)(playerBytes >> 24);
-                    uint8 facialhair = (uint8)(playerBytes2);
+                if (index == CORPSE_FIELD_BYTES_1)
+                    bytes1FieldOffset = fieldPos;
+                else if (index == CORPSE_FIELD_BYTES_2)
+                    bytes2FieldOffset = fieldPos;
 
-                    uint32 corpseBytes1 = ((0x00) | (race << 8) | (target->GetByteValue(PLAYER_BYTES_3, 0) << 16) | (skin << 24));
-                    uint32 corpseBytes2 = ((face) | (hairstyle << 8) | (haircolor << 16) | (facialhair << 24));
-
-                    if (index == CORPSE_FIELD_BYTES_1)
-                    {
-                        fieldBuffer << corpseBytes1;
-                    }
-                    else
-                    {
-                        fieldBuffer << corpseBytes2;
-                    }
-                }
-                else
-                {
-                    fieldBuffer << m_uint32Values[index];
-                }
-            }
-            else
-            {
-                fieldBuffer << m_uint32Values[index];
+                uint32 val = m_uint32Values[index];
+                EndianConvert(val);
+                fieldValues[fieldCount++] = val;
             }
         }
+
+        uint32 const blockCount = updateMask.GetBlockCount();
+        std::size_t const maskBytes = sizeof(UpdateMask::ClientUpdateMaskType) * blockCount;
+        std::size_t const headerBytes = 1 + maskBytes;
+        std::size_t const fieldsBytes = sizeof(uint32) * fieldCount;
+
+        slot.Buffer[0] = static_cast<uint8>(blockCount);
+#if ACORE_ENDIAN == ACORE_LITTLEENDIAN
+        std::memcpy(slot.Buffer.data() + 1, updateMask.GetBlocks(), maskBytes);
+#else
+        for (uint32 i = 0; i < blockCount; ++i)
+            WriteCorpseUInt32LE(slot.Buffer.data(), 1 + i * sizeof(uint32), updateMask.GetBlocks()[i]);
+#endif
+        if (fieldsBytes)
+            std::memcpy(slot.Buffer.data() + headerBytes, fieldValues.data(), fieldsBytes);
+
+        slot.Size = headerBytes + fieldsBytes;
+        slot.Bytes1Pos = bytes1FieldOffset >= 0 ? static_cast<int32>(headerBytes) + bytes1FieldOffset : -1;
+        slot.Bytes2Pos = bytes2FieldOffset >= 0 ? static_cast<int32>(headerBytes) + bytes2FieldOffset : -1;
+        slot.ObjectPtr = this;
+        slot.Guid = GetGUID();
+        slot.UpdateType = updateType;
+        slot.VisibleFlag = visibleFlag;
+        slot.FieldNotifyFlags = _fieldNotifyFlags;
+        std::memcpy(slot.ChangesMaskWords.data(), maskBlocks, sizeof(UpdateMask::ClientUpdateMaskType) * CorpseBroadcastSlot::MaskBlocks);
+        std::memcpy(slot.ValuesSnapshot.data(), m_uint32Values, sizeof(uint32) * CORPSE_END);
+        slot.Valid = true;
     }
 
-    *data << uint8(updateMask.GetBlockCount());
-    updateMask.AppendToPacket(data);
-    data->append(fieldBuffer);
+    if ((slot.Bytes1Pos < 0 && slot.Bytes2Pos < 0) || !sWorld->getBoolConfig(CONFIG_ALLOW_TWO_SIDE_INTERACTION_GROUP))
+    {
+        data->append(slot.Buffer.data(), slot.Size);
+        return;
+    }
+
+    Player* owner = ObjectAccessor::GetPlayer(*this, GetOwnerGUID());
+    if (!owner || owner == target || !owner->IsInRaidWith(target) || owner->GetTeamId() == target->GetTeamId())
+    {
+        data->append(slot.Buffer.data(), slot.Size);
+        return;
+    }
+
+    std::array<uint8, CorpseBroadcastSlot::MaxBufferSize> scratch;
+    std::memcpy(scratch.data(), slot.Buffer.data(), slot.Size);
+
+    uint32 const playerBytes = target->GetUInt32Value(PLAYER_BYTES);
+    uint32 const playerBytes2 = target->GetUInt32Value(PLAYER_BYTES_2);
+
+    uint8 const race = target->getRace();
+    uint8 const skin = static_cast<uint8>(playerBytes);
+    uint8 const face = static_cast<uint8>(playerBytes >> 8);
+    uint8 const hairstyle = static_cast<uint8>(playerBytes >> 16);
+    uint8 const haircolor = static_cast<uint8>(playerBytes >> 24);
+    uint8 const facialhair = static_cast<uint8>(playerBytes2);
+
+    if (slot.Bytes1Pos >= 0)
+    {
+        uint32 const corpseBytes1 = ((0x00) | (race << 8) | (target->GetByteValue(PLAYER_BYTES_3, 0) << 16) | (skin << 24));
+        WriteCorpseUInt32LE(scratch.data(), static_cast<std::size_t>(slot.Bytes1Pos), corpseBytes1);
+    }
+
+    if (slot.Bytes2Pos >= 0)
+    {
+        uint32 const corpseBytes2 = ((face) | (hairstyle << 8) | (haircolor << 16) | (facialhair << 24));
+        WriteCorpseUInt32LE(scratch.data(), static_cast<std::size_t>(slot.Bytes2Pos), corpseBytes2);
+    }
+
+    data->append(scratch.data(), slot.Size);
 }

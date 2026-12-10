@@ -20,14 +20,19 @@
 #include "CharacterCache.h"
 #include "Common.h"
 #include "DatabaseEnv.h"
+#include "GuidMgr.h"
 #include "Log.h"
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "StringConvert.h"
+#include "TC9Sidecar.h"
 #include "World.h"
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
+#include <unordered_set>
+#include <vector>
 
  // static data
 enum GuidType : uint8
@@ -487,7 +492,7 @@ inline bool ChangeColumn(TableStruct const& ts, std::string& str, std::string co
     return true;
 }
 
-inline std::string GetColumn(TableStruct const& ts, std::string& str, std::string const& column)
+inline std::string GetColumn(TableStruct const& ts, std::string const& str, std::string const& column)
 {
     std::string::size_type s, e;
     if (!FindColumn(ts, str, column, s, e))
@@ -789,8 +794,6 @@ DumpReturn PlayerDumpReader::LoadDump(std::istream& input, uint32 account, std::
     if (charcount >= sWorld->getIntConfig(CONFIG_CHARACTERS_PER_REALM))
         return DUMP_TOO_MANY_CHARS;
 
-    std::string newguid, chraccount;
-
     // make sure the same guid doesn't already exist and is safe to use
     bool incHighest = true;
     if (guid && guid < sObjectMgr->GetGenerator<HighGuid::Player>().GetNextAfterMaxUsed())
@@ -798,13 +801,9 @@ DumpReturn PlayerDumpReader::LoadDump(std::istream& input, uint32 account, std::
         CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHECK_GUID);
         stmt->SetData(0, guid);
 
-        if (PreparedQueryResult result = CharacterDatabase.Query(stmt))
-            guid = sObjectMgr->GetGenerator<HighGuid::Player>().GetNextAfterMaxUsed();                     // use first free if exists
-        else
+        if (!CharacterDatabase.Query(stmt))
             incHighest = false;
     }
-    else
-        guid = sObjectMgr->GetGenerator<HighGuid::Player>().GetNextAfterMaxUsed();
 
     // normalize the name if specified and check if it exists
     if (!normalizePlayerName(name))
@@ -821,33 +820,23 @@ DumpReturn PlayerDumpReader::LoadDump(std::istream& input, uint32 account, std::
     else
         name.clear();
 
-    // name encoded or empty
-    newguid = std::to_string(guid);
-    chraccount = std::to_string(account);
+    // Pass 1: validate and stage lines while collecting unique old IDs so we can atomically
+    // reserve exact ID ranges once before rewriting or committing (no TOCTOU window).
+    struct StagedDumpLine
+    {
+        uint32 TableIndex;
+        std::string Line;
+    };
 
-    std::map<ObjectGuid::LowType, ObjectGuid::LowType> items;
-    ObjectGuid::LowType itemLowGuidOffset = sObjectMgr->GetGenerator<HighGuid::Item>().GetNextAfterMaxUsed();
-
-    std::map<ObjectGuid::LowType, ObjectGuid::LowType> mails;
-    ObjectGuid::LowType mailLowGuidOffset = sObjectMgr->_mailId;
-
-    std::map<ObjectGuid::LowType, ObjectGuid::LowType> petIds;
-    ObjectGuid::LowType petLowGuidOffset = sObjectMgr->_hiPetNumber;
-
-    std::map<uint64, uint64> equipmentSetIds;
-    uint64 equipmentSetGuidOffset = sObjectMgr->_equipmentSetGuid;
+    std::vector<StagedDumpLine> stagedLines;
+    std::unordered_set<ObjectGuid::LowType> uniqueItems;
+    std::unordered_set<ObjectGuid::LowType> uniqueMails;
+    std::unordered_set<ObjectGuid::LowType> uniquePets;
+    std::unordered_set<uint64> uniqueEquipmentSets;
 
     std::string line;
-
-    uint8 gender = GENDER_NONE;
-    uint8 race = RACE_NONE;
-    uint8 playerClass = CLASS_NONE;
-    uint8 level = 1;
-
-    // for logs
     std::size_t lineNumber = 0;
 
-    CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
     while (std::getline(input, line))
     {
         ++lineNumber;
@@ -870,15 +859,11 @@ DumpReturn PlayerDumpReader::LoadDump(std::istream& input, uint32 account, std::
             return DUMP_FILE_BROKEN;
         }
 
-        DumpTableType type = DTT_CHARACTER;
         uint32 i;
         for (i = 0; i < DUMP_TABLE_COUNT; ++i)
         {
             if (tn == DumpTables[i].Name)
-            {
-                type = DumpTables[i].Type;
                 break;
-            }
         }
 
         if (i == DUMP_TABLE_COUNT)
@@ -891,6 +876,167 @@ DumpReturn PlayerDumpReader::LoadDump(std::istream& input, uint32 account, std::
         if (!ValidateFields(ts, line, lineNumber))
             return DUMP_FILE_BROKEN;
 
+        for (TableField const& field : ts.TableFields)
+        {
+            if (!field.IsDependentField)
+                continue;
+
+            switch (field.FieldGuidType)
+            {
+            case GUID_TYPE_ACCOUNT:
+            case GUID_TYPE_CHAR:
+            case GUID_TYPE_NULL:
+            {
+                std::string::size_type s, e;
+                if (!FindColumn(ts, line, field.FieldName, s, e))
+                    return DUMP_FILE_BROKEN;
+                break;
+            }
+            case GUID_TYPE_PET:
+            {
+                Optional<uint64> parsed = Acore::StringTo<uint64>(GetColumn(ts, line, field.FieldName));
+                if (!parsed)
+                    return DUMP_FILE_BROKEN;
+
+                uniquePets.insert(ObjectGuid::LowType(*parsed));
+                break;
+            }
+            case GUID_TYPE_MAIL:
+            {
+                Optional<uint64> parsed = Acore::StringTo<uint64>(GetColumn(ts, line, field.FieldName));
+                if (!parsed)
+                    return DUMP_FILE_BROKEN;
+
+                uniqueMails.insert(ObjectGuid::LowType(*parsed));
+                break;
+            }
+            case GUID_TYPE_ITEM:
+            {
+                Optional<uint64> parsed = Acore::StringTo<uint64>(GetColumn(ts, line, field.FieldName));
+                if (!parsed)
+                    return DUMP_FILE_BROKEN;
+
+                if (*parsed != 0)
+                    uniqueItems.insert(ObjectGuid::LowType(*parsed));
+                break;
+            }
+            case GUID_TYPE_EQUIPMENT_SET:
+            {
+                Optional<uint64> parsed = Acore::StringTo<uint64>(GetColumn(ts, line, field.FieldName));
+                if (!parsed)
+                    return DUMP_FILE_BROKEN;
+
+                uniqueEquipmentSets.insert(*parsed);
+                break;
+            }
+            }
+        }
+
+        if (DumpTables[i].Type == DTT_CHARACTER)
+        {
+            if (!Acore::StringTo<uint32>(GetColumn(ts, line, "race")) ||
+                !Acore::StringTo<uint32>(GetColumn(ts, line, "class")) ||
+                !Acore::StringTo<uint32>(GetColumn(ts, line, "gender")) ||
+                !Acore::StringTo<uint32>(GetColumn(ts, line, "level")))
+                return DUMP_FILE_BROKEN;
+
+            std::string::size_type s, e;
+            if (!FindColumn(ts, line, "name", s, e))
+                return DUMP_FILE_BROKEN;
+
+            if (name.empty() && !FindColumn(ts, line, "at_login", s, e))
+                return DUMP_FILE_BROKEN;
+        }
+
+        stagedLines.push_back({ i, std::move(line) });
+    }
+
+    if (input.fail() && !input.eof())
+        return DUMP_FILE_BROKEN;
+
+    // Pre-check bounds before atomically reserving ranges so overflow returns DUMP_GUID_OVERFLOW
+    auto& itemGuidGenerator = static_cast<AtomicObjectGuidGenerator<HighGuid::Item>&>(sGuidMgr->GetGenerator<HighGuid::Item>());
+    ObjectGuid::LowType const nextItemGuid = itemGuidGenerator.GetNextAfterMaxUsedAtomic();
+    ObjectGuid::LowType const maxItemCounter = ObjectGuid::GetMaxCounter(HighGuid::Item) - 1;
+    if (uniqueItems.size() > std::numeric_limits<uint32>::max() ||
+        nextItemGuid >= maxItemCounter ||
+        uniqueItems.size() > maxItemCounter - nextItemGuid)
+    {
+        LOG_ERROR("misc", "PlayerDump: importing {} items from next guid {} would overflow the item guid space", uniqueItems.size(), nextItemGuid);
+        return DUMP_GUID_OVERFLOW;
+    }
+
+    ObjectGuid::LowType const nextPlayerGuid = sObjectMgr->GetGenerator<HighGuid::Player>().GetNextAfterMaxUsed();
+    if (incHighest && nextPlayerGuid >= ObjectGuid::GetMaxCounter(HighGuid::Player) - 1)
+    {
+        LOG_ERROR("misc", "PlayerDump: importing a character with next guid {} would overflow the player guid space", nextPlayerGuid);
+        return DUMP_GUID_OVERFLOW;
+    }
+
+    uint32 const nextMailId = sGuidMgr->GetNextMailID();
+    if (uniqueMails.size() > std::numeric_limits<uint32>::max() ||
+        nextMailId >= 0xFFFFFFFE ||
+        uniqueMails.size() > 0xFFFFFFFE - nextMailId)
+    {
+        LOG_ERROR("misc", "PlayerDump: importing {} mails from next id {} would overflow the mail id space", uniqueMails.size(), nextMailId);
+        return DUMP_GUID_OVERFLOW;
+    }
+
+    uint32 const nextPetNumber = sGuidMgr->GetNextPetNumber();
+    if (uniquePets.size() > std::numeric_limits<uint32>::max() ||
+        nextPetNumber >= 0xFFFFFFFE ||
+        uniquePets.size() > 0xFFFFFFFE - nextPetNumber)
+    {
+        LOG_ERROR("misc", "PlayerDump: importing {} pets from next id {} would overflow the pet number space", uniquePets.size(), nextPetNumber);
+        return DUMP_GUID_OVERFLOW;
+    }
+
+    uint64 const nextEquipSetGuid = sGuidMgr->GetNextEquipmentSetGuid();
+    if (nextEquipSetGuid >= UI64LIT(0xFFFFFFFFFFFFFFFE) ||
+        static_cast<uint64>(uniqueEquipmentSets.size()) > UI64LIT(0xFFFFFFFFFFFFFFFE) - nextEquipSetGuid)
+    {
+        LOG_ERROR("misc", "PlayerDump: importing {} equipment sets from next guid {} would overflow the equipment set guid space", uniqueEquipmentSets.size(), nextEquipSetGuid);
+        return DUMP_GUID_OVERFLOW;
+    }
+
+    // Atomically reserve all ID ranges once before rewriting any rows
+    if (incHighest)
+        guid = sObjectMgr->GetGenerator<HighGuid::Player>().Generate();
+
+    std::string const newguid = std::to_string(guid);
+    std::string const chraccount = std::to_string(account);
+
+    bool const clusterMode = sToCloud9Sidecar->ClusterModeEnabled();
+    ObjectGuid::LowType const itemLowGuidOffset = (uniqueItems.empty() || clusterMode)
+        ? itemGuidGenerator.GetNextAfterMaxUsedAtomic()
+        : itemGuidGenerator.FetchAdd(static_cast<uint32>(uniqueItems.size()));
+    ObjectGuid::LowType const mailLowGuidOffset = sGuidMgr->FetchAddMailID(static_cast<uint32>(uniqueMails.size()));
+    ObjectGuid::LowType const petLowGuidOffset = sGuidMgr->FetchAddPetNumber(static_cast<uint32>(uniquePets.size()));
+    uint64 const equipmentSetGuidOffset = sGuidMgr->FetchAddEquipmentSetGuid(static_cast<uint64>(uniqueEquipmentSets.size()));
+
+    std::map<ObjectGuid::LowType, ObjectGuid::LowType> items;
+    if (clusterMode)
+    {
+        for (ObjectGuid::LowType const oldItemGuid : uniqueItems)
+            items[oldItemGuid] = itemGuidGenerator.Generate();
+    }
+    std::map<ObjectGuid::LowType, ObjectGuid::LowType> mails;
+    std::map<ObjectGuid::LowType, ObjectGuid::LowType> petIds;
+    std::map<uint64, uint64> equipmentSetIds;
+
+    uint8 gender = GENDER_NONE;
+    uint8 race = RACE_NONE;
+    uint8 playerClass = CLASS_NONE;
+    uint8 level = 1;
+
+    // Pass 2: rewrite staged lines using the exclusively reserved ID ranges
+    CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+    for (StagedDumpLine& staged : stagedLines)
+    {
+        TableStruct const& ts = CharacterTables[staged.TableIndex];
+        DumpTableType const type = DumpTables[staged.TableIndex].Type;
+        std::string& stagedLine = staged.Line;
+
         // per field guid offsetting
         for (TableField const& field : ts.TableFields)
         {
@@ -900,33 +1046,33 @@ DumpReturn PlayerDumpReader::LoadDump(std::istream& input, uint32 account, std::
             switch (field.FieldGuidType)
             {
             case GUID_TYPE_ACCOUNT:
-                if (!ChangeColumn(ts, line, field.FieldName, chraccount))
+                if (!ChangeColumn(ts, stagedLine, field.FieldName, chraccount))
                     return DUMP_FILE_BROKEN;
                 break;
             case GUID_TYPE_CHAR:
-                if (!ChangeColumn(ts, line, field.FieldName, newguid))
+                if (!ChangeColumn(ts, stagedLine, field.FieldName, newguid))
                     return DUMP_FILE_BROKEN;
                 break;
             case GUID_TYPE_PET:
-                if (!ChangeGuid(ts, line, field.FieldName, petIds, petLowGuidOffset))
+                if (!ChangeGuid(ts, stagedLine, field.FieldName, petIds, petLowGuidOffset))
                     return DUMP_FILE_BROKEN;
                 break;
             case GUID_TYPE_MAIL:
-                if (!ChangeGuid(ts, line, field.FieldName, mails, mailLowGuidOffset))
+                if (!ChangeGuid(ts, stagedLine, field.FieldName, mails, mailLowGuidOffset))
                     return DUMP_FILE_BROKEN;
                 break;
             case GUID_TYPE_ITEM:
-                if (!ChangeGuid(ts, line, field.FieldName, items, itemLowGuidOffset, true))
+                if (!ChangeGuid(ts, stagedLine, field.FieldName, items, itemLowGuidOffset, true))
                     return DUMP_FILE_BROKEN;
                 break;
             case GUID_TYPE_EQUIPMENT_SET:
-                if (!ChangeGuid(ts, line, field.FieldName, equipmentSetIds, equipmentSetGuidOffset))
+                if (!ChangeGuid(ts, stagedLine, field.FieldName, equipmentSetIds, equipmentSetGuidOffset))
                     return DUMP_FILE_BROKEN;
                 break;
             case GUID_TYPE_NULL:
             {
                 static std::string const NullString("NULL");
-                if (!ChangeColumn(ts, line, field.FieldName, NullString))
+                if (!ChangeColumn(ts, stagedLine, field.FieldName, NullString))
                     return DUMP_FILE_BROKEN;
                 break;
             }
@@ -938,25 +1084,25 @@ DumpReturn PlayerDumpReader::LoadDump(std::istream& input, uint32 account, std::
         {
         case DTT_CHARACTER:
         {
-            race = *Acore::StringTo<uint32>(GetColumn(ts, line, "race"));
-            playerClass = *Acore::StringTo<uint32>(GetColumn(ts, line, "class"));
-            gender = *Acore::StringTo<uint32>(GetColumn(ts, line, "gender"));
-            level = *Acore::StringTo<uint32>(GetColumn(ts, line, "level"));
+            race = *Acore::StringTo<uint32>(GetColumn(ts, stagedLine, "race"));
+            playerClass = *Acore::StringTo<uint32>(GetColumn(ts, stagedLine, "class"));
+            gender = *Acore::StringTo<uint32>(GetColumn(ts, stagedLine, "gender"));
+            level = *Acore::StringTo<uint32>(GetColumn(ts, stagedLine, "level"));
             if (name.empty())
             {
                 // generate a temporary name
                 std::string guidPart = Acore::StringFormat("{:X}", guid);
                 std::size_t maxCharsFromOriginalName = MAX_PLAYER_NAME - guidPart.length();
 
-                name = GetColumn(ts, line, "name").substr(0, maxCharsFromOriginalName) + guidPart;
+                name = GetColumn(ts, stagedLine, "name").substr(0, maxCharsFromOriginalName) + guidPart;
 
                 // characters.at_login set to "rename on login"
-                if (!ChangeColumn(ts, line, "name", name))
+                if (!ChangeColumn(ts, stagedLine, "name", name))
                     return DUMP_FILE_BROKEN;
-                if (!ChangeColumn(ts, line, "at_login", "1"))
+                if (!ChangeColumn(ts, stagedLine, "at_login", "1"))
                     return DUMP_FILE_BROKEN;
             }
-            else if (!ChangeColumn(ts, line, "name", name)) // characters.name
+            else if (!ChangeColumn(ts, stagedLine, "name", name)) // characters.name
                 return DUMP_FILE_BROKEN;
             break;
         }
@@ -964,39 +1110,15 @@ DumpReturn PlayerDumpReader::LoadDump(std::istream& input, uint32 account, std::
             break;
         }
 
-        FixNULLfields(line);
+        FixNULLfields(stagedLine);
 
-        trans->Append(line.c_str());
-    }
-
-    if (input.fail() && !input.eof())
-        return DUMP_FILE_BROKEN;
-
-    // Imported items and the character take guids from the generators' next values without going through their overflow check
-    if (uint64(itemLowGuidOffset) + items.size() >= ObjectGuid::GetMaxCounter(HighGuid::Item) - 1)
-    {
-        LOG_ERROR("misc", "PlayerDump: importing {} items from next guid {} would overflow the item guid space", items.size(), itemLowGuidOffset);
-        return DUMP_GUID_OVERFLOW;
-    }
-
-    if (incHighest && guid >= ObjectGuid::GetMaxCounter(HighGuid::Player) - 1)
-    {
-        LOG_ERROR("misc", "PlayerDump: importing a character with next guid {} would overflow the player guid space", guid);
-        return DUMP_GUID_OVERFLOW;
+        trans->Append(stagedLine.c_str());
     }
 
     CharacterDatabase.CommitTransaction(trans);
 
     // in case of name conflict player has to rename at login anyway
     sCharacterCache->AddCharacterCacheEntry(ObjectGuid(HighGuid::Player, guid), account, name, gender, race, playerClass, level);
-
-    sObjectMgr->GetGenerator<HighGuid::Item>().Set(sObjectMgr->GetGenerator<HighGuid::Item>().GetNextAfterMaxUsed() + items.size());
-    sObjectMgr->_mailId += mails.size();
-    sObjectMgr->_hiPetNumber += petIds.size();
-    sObjectMgr->_equipmentSetGuid += equipmentSetIds.size();
-
-    if (incHighest)
-        sObjectMgr->GetGenerator<HighGuid::Player>().Generate();
 
     sWorld->UpdateRealmCharCount(account);
 

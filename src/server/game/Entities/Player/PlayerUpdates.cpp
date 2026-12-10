@@ -1662,7 +1662,7 @@ void Player::UpdateVisibilityForPlayer(bool mapChange)
         m_seer = this;
 
     Acore::VisibleNotifier notifier(*this, mapChange);
-    Cell::VisitObjects(GetSightPosition().GetPositionX(), GetSightPosition().GetPositionY(), GetMap(), notifier, GetSightRange());
+    GetMap()->VisitVisibleObjectsForPlayer(*this, GetSightPosition(), GetSightRange(), mapChange, false, notifier);
     Cell::VisitFarVisibleObjects(GetSightPosition().GetPositionX(), GetSightPosition().GetPositionY(), GetMap(), notifier, VISIBILITY_DISTANCE_GIGANTIC);
     notifier.SendToSelf();
 
@@ -1675,6 +1675,9 @@ void Player::UpdateObjectVisibility(bool forced, bool fromUpdate)
     // Prevent updating visibility if player is not in world (example: LoadFromDB sets drunkstate which updates invisibility while player is not in map)
     if (!IsInWorld())
         return;
+
+    if (Map* map = FindMap())
+        map->RefreshSpatialEntityFlags(this);
 
     if (!forced)
         AddToNotify(NOTIFY_VISIBILITY_CHANGED);

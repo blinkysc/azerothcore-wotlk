@@ -266,22 +266,30 @@ void MapMgr::Update(uint32 diff)
         }
     }
 
-    MapMapType::iterator iter = i_maps.begin();
-    for (; iter != i_maps.end(); ++iter)
-    {
-        bool full = mapUpdateStep < 3 && ((mapUpdateStep == 0 && !iter->second->IsBattlegroundOrArena() && !iter->second->IsDungeon()) || (mapUpdateStep == 1 && iter->second->IsBattlegroundOrArena()) || (mapUpdateStep == 2 && iter->second->IsDungeon()));
-        if (m_updater.activated())
-            m_updater.schedule_update(*iter->second, uint32(full ? i_timer[mapUpdateStep].GetCurrent() : 0), diff);
-        else
-            iter->second->Update(uint32(full ? i_timer[mapUpdateStep].GetCurrent() : 0), diff);
-    }
+    bool const profileEnabled = Map::IsTickProfilerEnabled();
 
-    if (m_updater.activated())
-        m_updater.wait();
+    {
+        ScopedStageTimer dispatchTimer(_tickProfile, TickStage::WorldMapsDispatchWait, profileEnabled);
+
+        MapMapType::iterator iter = i_maps.begin();
+        for (; iter != i_maps.end(); ++iter)
+        {
+            bool full = mapUpdateStep < 3 && ((mapUpdateStep == 0 && !iter->second->IsBattlegroundOrArena() && !iter->second->IsDungeon()) || (mapUpdateStep == 1 && iter->second->IsBattlegroundOrArena()) || (mapUpdateStep == 2 && iter->second->IsDungeon()));
+            if (m_updater.activated())
+                m_updater.schedule_update(*iter->second, uint32(full ? i_timer[mapUpdateStep].GetCurrent() : 0), diff);
+            else
+                iter->second->Update(uint32(full ? i_timer[mapUpdateStep].GetCurrent() : 0), diff);
+        }
+
+        if (m_updater.activated())
+            m_updater.wait();
+    }
 
     if (mapUpdateStep < 3)
     {
-        for (iter = i_maps.begin(); iter != i_maps.end(); ++iter)
+        ScopedStageTimer delayedTimer(_tickProfile, TickStage::WorldMapsDelayed, profileEnabled);
+
+        for (MapMapType::iterator iter = i_maps.begin(); iter != i_maps.end(); ++iter)
         {
             bool full = ((mapUpdateStep == 0 && !iter->second->IsBattlegroundOrArena() && !iter->second->IsDungeon()) || (mapUpdateStep == 1 && iter->second->IsBattlegroundOrArena()) || (mapUpdateStep == 2 && iter->second->IsDungeon()));
             if (full)
@@ -297,6 +305,76 @@ void MapMgr::Update(uint32 diff)
         mapUpdateStep = 0;
         i_timer[3].SetCurrent(0);
     }
+
+    if (profileEnabled)
+    {
+        std::lock_guard<std::mutex> mapGuard(Lock);
+        std::lock_guard<std::mutex> profileGuard(_profileMutex);
+
+        _publishedTickProfile.MergeFrom(_tickProfile);
+        _tickProfile.Reset();
+
+        for (auto& mapPair : i_maps)
+        {
+            Map* map = mapPair.second;
+            _publishedTickProfile.MergeFrom(map->GetTickProfile());
+            map->ResetTickProfile();
+
+            if (MapInstanced* mapInstanced = map->ToMapInstanced())
+            {
+                MapInstanced::InstancedMaps& instances = mapInstanced->GetInstancedMaps();
+                for (auto& instancePair : instances)
+                {
+                    _publishedTickProfile.MergeFrom(instancePair.second->GetTickProfile());
+                    instancePair.second->ResetTickProfile();
+                }
+            }
+        }
+    }
+}
+
+void MapMgr::CollectTickProfiles(TickStageProfile& outProfile, bool reset)
+{
+    std::lock_guard<std::mutex> profileGuard(_profileMutex);
+    if (reset)
+        _publishedTickProfile.Reset();
+    else
+        outProfile.MergeFrom(_publishedTickProfile);
+}
+
+bool MapMgr::ConfigureZoneTileScope(uint32 mapId, MapTileScope const& scope, bool preloadObjects)
+{
+    MapEntry const* entry = sMapStore.LookupEntry(mapId);
+    if (!entry)
+    {
+        LOG_ERROR("server.loading", "MapMgr::ConfigureZoneTileScope: unknown mapId {}.", mapId);
+        return false;
+    }
+
+    if (entry->Instanceable())
+    {
+        LOG_ERROR("server.loading", "MapMgr::ConfigureZoneTileScope: mapId {} is instanceable; zone tile scoping only supports base non-instance maps.", mapId);
+        return false;
+    }
+
+    Map* baseMap = FindBaseMap(mapId);
+    if (!baseMap)
+        baseMap = CreateBaseMap(mapId);
+
+    if (!baseMap)
+    {
+        LOG_ERROR("server.loading", "MapMgr::ConfigureZoneTileScope: failed to create base map for mapId {}.", mapId);
+        return false;
+    }
+
+    if (baseMap->Instanceable())
+    {
+        LOG_ERROR("server.loading", "MapMgr::ConfigureZoneTileScope: base map for mapId {} is instanceable.", mapId);
+        return false;
+    }
+
+    baseMap->ApplyTileScope(scope, preloadObjects);
+    return true;
 }
 
 void MapMgr::DoDelayedMovesAndRemoves()

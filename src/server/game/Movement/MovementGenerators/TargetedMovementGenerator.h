@@ -25,6 +25,8 @@
 #include "Timer.h"
 #include "Unit.h"
 
+struct AsyncPathResult;
+
 enum ChaseMovementMode
 {
     CHASE_MODE_NORMAL,      // chasing target
@@ -51,7 +53,7 @@ public:
 
     bool PositionOkay(T* owner, Unit* target, Optional<float> maxDistance, Optional<ChaseAngle> angle);
 
-    void unitSpeedChanged() { _lastTargetPosition.reset(); }
+    void unitSpeedChanged() { _lastTargetPosition.reset(); _pendingPathRequestId = 0; }
     Unit* GetTarget() const { return AbstractFollower::GetTarget(); }
 
     bool EnableWalking() const { return false; }
@@ -61,8 +63,22 @@ public:
     void SetNewTarget(Unit* target);
 
     void DistanceYourself(T* owner, float distance);
-    bool DispatchSplineToPosition(T* owner, float x, float y, float z, bool walk, bool cutPath, float maxTarget, bool forceDest, bool target = false);
+    bool DispatchSplineToPosition(T* owner, float x, float y, float z, bool walk, bool cutPath, float maxTarget, bool forceDest, bool target = false, bool allowAsync = true);
+    void OnAsyncPathCompleted(T* owner, AsyncPathResult&& result);
+    [[nodiscard]] uint64 GetPendingPathRequestId() const { return _pendingPathRequestId; }
 private:
+    struct PendingChasePath
+    {
+        float DestX{ 0.0f };
+        float DestY{ 0.0f };
+        float DestZ{ 0.0f };
+        float MaxTarget{ 0.0f };
+        bool Walk{ false };
+        bool CutPath{ false };
+        bool ForceDest{ false };
+        bool TargetFacing{ false };
+    };
+
     TimeTrackerSmall i_leashExtensionTimer;
     std::unique_ptr<PathGenerator> i_path;
     TimeTrackerSmall i_recheckDistance;
@@ -76,6 +92,8 @@ private:
     bool _fallbackPositioning = false;
 
     ChaseMovementMode m_currentMode;
+    uint64 _pendingPathRequestId{ 0 };
+    PendingChasePath _pendingPath;
 };
 
 template<class T>
@@ -96,7 +114,7 @@ public:
 
     Unit* GetTarget() const { return AbstractFollower::GetTarget(); }
 
-    void unitSpeedChanged() { _lastTargetPosition.reset(); }
+    void unitSpeedChanged() { _lastTargetPosition.reset(); _pendingPathRequestId = 0; }
 
     bool PositionOkay(Unit* target, bool isPlayerPet, bool& targetIsMoving, uint32 diff);
 
@@ -104,8 +122,19 @@ public:
     static void _addUnitStateMove(T* u) { u->AddUnitState(UNIT_STATE_FOLLOW_MOVE); }
 
     float GetFollowRange() const { return _range; }
+    void OnAsyncPathCompleted(T* owner, AsyncPathResult&& result);
+    [[nodiscard]] uint64 GetPendingPathRequestId() const { return _pendingPathRequestId; }
 
 private:
+    struct PendingFollowPath
+    {
+        float DestX{ 0.0f };
+        float DestY{ 0.0f };
+        float DestZ{ 0.0f };
+        bool FollowingMaster{ false };
+        bool IsFollowingPlayer{ false };
+    };
+
     std::unique_ptr<PathGenerator> i_path;
     TimeTrackerSmall i_recheckPredictedDistanceTimer;
     bool i_recheckPredictedDistance;
@@ -116,6 +145,8 @@ private:
     ChaseAngle _angle;
     bool _inheritWalkState;
     bool _inheritSpeed;
+    uint64 _pendingPathRequestId{ 0 };
+    PendingFollowPath _pendingPath;
 };
 
 #endif

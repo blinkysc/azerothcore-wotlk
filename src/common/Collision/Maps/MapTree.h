@@ -20,6 +20,7 @@
 
 #include "BoundingIntervalHierarchy.h"
 #include "Define.h"
+#include <atomic>
 #include <unordered_map>
 
 namespace VMAP
@@ -61,6 +62,7 @@ namespace VMAP
         // empty tiles have no tile file, hence map with bool instead of just a set (consistency check)
         loadedTileMap iLoadedTiles;
         std::string iBasePath;
+        std::atomic<bool> _sealed{ false };
 
     private:
         bool GetIntersectionTime(G3D::Ray const& pRay, float& pMaxDist, bool StopAtFirstHit, ModelIgnoreFlags ignoreFlags) const;
@@ -83,6 +85,8 @@ namespace VMAP
         void UnloadMap();
         bool LoadMapTile(uint32 tileX, uint32 tileY);
         void UnloadMapTile(uint32 tileX, uint32 tileY);
+        void Seal() { _sealed.store(true, std::memory_order_release); }
+        [[nodiscard]] bool IsSealed() const { return _sealed.load(std::memory_order_acquire); }
         [[nodiscard]] bool isTiled() const { return iIsTiled; }
         [[nodiscard]] uint32 numLoadedTiles() const { return iLoadedTiles.size(); }
         void GetModelInstances(ModelInstance*& models, uint32& count);

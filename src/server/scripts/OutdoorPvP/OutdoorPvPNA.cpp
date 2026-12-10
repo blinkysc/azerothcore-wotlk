@@ -85,11 +85,12 @@ void OutdoorPvPNA::HandleKillImpl(Player* player, Unit* killed)
     }
 }
 
-void UpdateCreatureHalaa(ObjectGuid::LowType spawnId, Map* map, float x, float y)
+void UpdateCreatureHalaa(OutdoorPvP* pvp, ObjectGuid::LowType spawnId, Map* map, float x, float y)
 {
-    CreatureData& data = sObjectMgr->NewOrExistCreatureData(spawnId);
-
-    sObjectMgr->AddCreatureToGrid(spawnId, &data);
+    if (pvp)
+        pvp->UnsuppressOwnedGridCreature(spawnId);
+    else
+        OutdoorPvP::UnsuppressGridCreature(spawnId);
 
     // Spawn if necessary (loaded grids only)
     if (!map->Instanceable() && map->IsGridLoaded(x, y))
@@ -127,8 +128,8 @@ void OPvPCapturePointNA::DespawnCreatures(HalaaNPCS teamNPC)
     for (int i = 0; i < NA_HALAA_CREATURE_TEAM_SPAWN; i++)
     {
         ObjectGuid::LowType spawnId = teamNPC[i];
+        _pvp->SuppressOwnedGridCreature(spawnId);
         auto bounds = _pvp->GetMap()->GetCreatureBySpawnIdStore().equal_range(spawnId);
-        CreatureData const* data = sObjectMgr->GetCreatureData(spawnId);
         for (auto itr = bounds.first; itr != bounds.second;)
         {
             // can happen when closing the core
@@ -137,7 +138,6 @@ void OPvPCapturePointNA::DespawnCreatures(HalaaNPCS teamNPC)
             {
                 ++itr;
                 c->AddObjectToRemoveList();
-                sObjectMgr->RemoveCreatureFromGrid(spawnId, data);
                 _creatures[i] = 0;
                 _creatureTypes[_creatures[i]] = 0;
             }
@@ -153,7 +153,7 @@ void OPvPCapturePointNA::SpawnNPCsForTeam(HalaaNPCS teamNPC)
         CreatureData const* data = sObjectMgr->GetCreatureData(spawnId);
         if (data)
         {
-            UpdateCreatureHalaa(spawnId, _pvp->GetMap(), data->posX, data->posY);
+            UpdateCreatureHalaa(_pvp, spawnId, _pvp->GetMap(), data->posX, data->posY);
             _creatures[i] = spawnId;
             _creatureTypes[_creatures[i]] = i;
         }
@@ -386,6 +386,7 @@ void OutdoorPvPNA::SendRemoveWorldStates(Player* player)
 
 bool OutdoorPvPNA::Update(uint32 diff)
 {
+    SweepRetiredDynamicData();
     return m_obj->Update(diff);
 }
 
@@ -914,7 +915,10 @@ struct outdoorpvp_na_halaa_creatures : public ScriptedAI
                     }
                     c->AddObjectToRemoveList();
                     entry++;
-                    sObjectMgr->RemoveCreatureFromGrid(c->GetSpawnId(), c->GetCreatureData());
+                    if (OutdoorPvP* pvp = sOutdoorPvPMgr->GetOutdoorPvPToZoneId(NA_BUFF_ZONE))
+                        pvp->SuppressOwnedGridCreature(c->GetSpawnId());
+                    else
+                        OutdoorPvP::SuppressGridCreature(c->GetSpawnId());
                 }
             }
         }

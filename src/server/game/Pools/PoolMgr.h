@@ -23,7 +23,10 @@
 #include "GameObject.h"
 #include "QuestDef.h"
 #include <memory>
+#include <shared_mutex>
 #include <type_traits>
+#include <unordered_set>
+#include <vector>
 
 class Map;
 
@@ -169,6 +172,15 @@ public:
     void ChangeWeeklyQuests();
     void ReSpawnPoolQuests();
 
+    [[nodiscard]] bool IsPooledQuestActive(uint32 questId) const;
+    void CopyActiveCreatureQuestRelations(uint32 creatureEntry, std::vector<uint32>& outQuests) const;
+    void CopyActiveGOQuestRelations(uint32 goEntry, std::vector<uint32>& outQuests) const;
+    void CopyActiveQuestRelationEntries(std::unordered_set<uint32>& outCreatureEntries,
+        std::unordered_set<uint32>& outGOEntries) const;
+    void RegisterActivePooledQuest(uint32 questId);
+    void UnregisterActivePooledQuest(uint32 questId);
+    void RebuildAllActivePooledQuestRelations();
+
     PooledQuestRelation mQuestCreatureRelation;
     PooledQuestRelation mQuestGORelation;
 
@@ -211,6 +223,12 @@ private:
 
     // active state of quest pools; per-map state lives on each Map's SpawnedPoolData
     SpawnedPoolData mQuestSpawnedData;
+
+    // runtime overlay for active pooled quest relations and event pools (avoids mutating sealed ObjectMgr)
+    mutable std::shared_mutex _overlayLock;
+    std::unordered_set<uint32> _activePooledQuests;
+    PooledQuestRelation _activeCreatureQuestRelations;
+    PooledQuestRelation _activeGOQuestRelations;
 };
 
 #define sPoolMgr PoolMgr::instance()

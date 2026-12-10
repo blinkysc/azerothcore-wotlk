@@ -29,19 +29,19 @@
 #include "ModelIgnoreFlags.h"
 #include "ObjectDefines.h"
 #include "ObjectGuid.h"
+#include "ObjectVisibilityContainer.h"
 #include "Optional.h"
 #include "Position.h"
 #include "SpellDefines.h"
 #include "UnitDefines.h"
 #include "UpdateData.h"
+#include "UpdateFields.h"
 #include "UpdateMask.h"
-#include "ObjectVisibilityContainer.h"
+#include <limits>
 #include <memory>
 #include <set>
 #include <sstream>
 #include <string>
-
-#include "UpdateFields.h"
 
 class ALEEventProcessor;
 
@@ -192,14 +192,24 @@ public:
     void ClearUpdateMask(bool remove);
 
     [[nodiscard]] uint16 GetValuesCount() const { return m_valuesCount; }
+    [[nodiscard]] uint64 GetValuesVersion() const { return _valuesVersion; }
 
     [[nodiscard]] virtual bool hasQuest(uint32 /* quest_id */) const { return false; }
     [[nodiscard]] virtual bool hasInvolvedQuest(uint32 /* quest_id */) const { return false; }
     virtual void BuildUpdate(UpdateDataMapType&) {}
     void BuildFieldsUpdate(Player*, UpdateDataMapType&);
 
-    void SetFieldNotifyFlag(uint16 flag) { _fieldNotifyFlags |= flag; }
-    void RemoveFieldNotifyFlag(uint16 flag) { _fieldNotifyFlags &= ~flag; }
+    void SetFieldNotifyFlag(uint16 flag)
+    {
+        _fieldNotifyFlags |= flag;
+        ++_valuesVersion;
+    }
+
+    void RemoveFieldNotifyFlag(uint16 flag)
+    {
+        _fieldNotifyFlags &= ~flag;
+        ++_valuesVersion;
+    }
 
     // FG: some hacky helpers
     void ForceValuesUpdateAtIndex(uint32);
@@ -282,6 +292,7 @@ protected:
 
 private:
     bool m_inWorld;
+    uint64 _valuesVersion{ 0 };
 
     PackedGuid m_PackGUID;
 
@@ -480,6 +491,7 @@ private:
 
 class WorldObject : public Object, public WorldLocation
 {
+    friend class Map;
 protected:
     explicit WorldObject();
 public:
@@ -491,6 +503,20 @@ public:
 
     void AddToWorld() override;
     void RemoveFromWorld() override;
+
+    void Relocate(float x, float y);
+    void Relocate(float x, float y, float z);
+    void Relocate(float x, float y, float z, float orientation);
+    void Relocate(Position const& pos);
+    void Relocate(Position const* pos);
+    void RelocatePolarOffset(float angle, float dist, float z = 0.0f);
+    void RelocateOffset(Position const& offset);
+    void SetOrientation(float orientation);
+
+    static constexpr uint32 INVALID_SPATIAL_SLOT = std::numeric_limits<uint32>::max();
+
+    [[nodiscard]] uint32 GetSpatialSlot() const { return _spatialSlot; }
+    void SetSpatialSlot(uint32 slot) { _spatialSlot = slot; }
 
     void GetNearPoint2D(WorldObject const* searcher, float& x, float& y, float distance, float absAngle, Position const* startPos = nullptr) const;
     void GetNearPoint2D(float& x, float& y, float distance, float absAngle, Position const* startPos = nullptr) const;
@@ -525,6 +551,7 @@ public:
     [[nodiscard]] bool InSamePhase(uint32 phasemask) const { return m_useCombinedPhases ? GetPhaseMask() & phasemask : GetPhaseMask() == phasemask; }
 
     [[nodiscard]] uint32 GetZoneId() const;
+    [[nodiscard]] uint32 GetCachedZoneId() const { return _zoneId; }
     [[nodiscard]] uint32 GetAreaId() const;
     void GetZoneAndAreaId(uint32& zoneid, uint32& areaid) const;
     [[nodiscard]] bool IsOutdoors() const;
@@ -847,10 +874,12 @@ private:
 
     void RemoveFromMapVisibilityOverrideContainers();
     void AddToMapVisibilityOverrideContainers();
+    void SyncSpatialPosition();
 
     GuidUnorderedSet _allowedLooters;
 
     ObjectVisibilityContainer _objectVisibilityContainer;
+    uint32 _spatialSlot{ INVALID_SPATIAL_SLOT };
 };
 
 namespace Acore

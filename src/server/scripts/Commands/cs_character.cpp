@@ -331,6 +331,12 @@ public:
     //rename characters
     static bool HandleCharacterRenameCommand(ChatHandler* handler, Optional<PlayerIdentifier> player, Optional<bool> reserveName, Optional<std::string_view> newNameV)
     {
+        if (reserveName && sObjectMgr->IsSealed())
+        {
+            handler->SendErrorMessage("ObjectMgr is sealed (read-only mode); command disabled.");
+            return false;
+        }
+
         if (!player && newNameV)
             return false;
 

@@ -22,19 +22,21 @@
 #include "GridDefines.h"
 #include "MapDefines.h"
 #include "MapGrid.h"
-
+#include <atomic>
+#include <bitset>
 #include <mutex>
 
 class Map;
+class MapTileScope;
 
 class MapGridManager
 {
 public:
     MapGridManager(Map* map) : _map(map), _createdGridsCount(0), _loadedGridsCount(0) { }
 
-    void CreateGrid(uint16 const x, uint16 const y);
+    bool CreateGrid(uint16 const x, uint16 const y);
     bool LoadGrid(uint16 const x, uint16 const y);
-    void UnloadGrid(uint16 const x, uint16 const y);
+    void UnloadGrid(uint16 const x, uint16 const y, bool force = false);
     bool IsGridCreated(uint16 const x, uint16 const y) const;
     bool IsGridLoaded(uint16 const x, uint16 const y) const;
     MapGridType* GetGrid(uint16 const x, uint16 const y);
@@ -49,13 +51,18 @@ public:
     bool IsGridsFullyCreated() const;
     bool IsGridsFullyLoaded() const;
 
+    void SetTileScope(MapTileScope const* scope);
+    [[nodiscard]] MapTileScope const* GetTileScope() const { return _tileScope.load(std::memory_order_acquire); }
+
 private:
     Map* _map;
+    std::atomic<MapTileScope const*> _tileScope{ nullptr };
 
     uint32 _createdGridsCount;
     uint32 _loadedGridsCount;
 
     std::mutex _gridLock;
+    std::bitset<MAX_NUMBER_OF_GRIDS * MAX_NUMBER_OF_GRIDS> _loggedOutOfScopeGrids;
     std::unique_ptr<MapGridType> _mapGrid[MAX_NUMBER_OF_GRIDS][MAX_NUMBER_OF_GRIDS];
 };
 

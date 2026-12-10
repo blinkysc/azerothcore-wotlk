@@ -24,21 +24,25 @@
 #include "Define.h"
 #include "DynamicTree.h"
 #include "EventProcessor.h"
+#include "FrameArena.h"
 #include "GameObjectModel.h"
 #include "GridDefines.h"
 #include "GridRefMgr.h"
-#include "Timer.h"
+#include "GridTerrainData.h"
 #include "MapCollisionData.h"
 #include "MapGridManager.h"
 #include "MapRefMgr.h"
+#include "MapTileScope.h"
 #include "ObjectDefines.h"
 #include "ObjectGuid.h"
-#include "PathGenerator.h"
 #include "Position.h"
 #include "SharedDefines.h"
+#include "SpatialHashGrid.h"
 #include "SpawnData.h"
+#include "StageHistogram.h"
 #include "Timer.h"
-#include "GridTerrainData.h"
+#include "ZoneHotEntityTable.h"
+#include <atomic>
 #include <bitset>
 #include <list>
 #include <memory>
@@ -70,6 +74,8 @@ class PathGenerator;
 class WorldSession;
 class SpawnedPoolData;
 class Vehicle;
+class AsyncPathResultQueue;
+struct AsyncPathRequest;
 
 enum WeatherState : uint32;
 
@@ -80,8 +86,11 @@ namespace VMAP
 
 namespace Acore
 {
-    struct ObjectUpdater;
+    struct CreatureRelocationNotifier;
     struct LargeObjectUpdater;
+    struct ObjectUpdater;
+    struct VisibleChangesNotifier;
+    struct VisibleNotifier;
 }
 
 struct ScriptAction
@@ -521,7 +530,43 @@ public:
     // Do whatever you want to all the players in map [including GameMasters], i.e.: param exec = [&](Player* p) { p->Whatever(); }
     void DoForAllPlayers(std::function<void(Player*)> exec);
 
-    void EnsureGridCreated(GridCoord const& gridCoord);
+    bool EnsureGridCreated(GridCoord const& gridCoord);
+    void ApplyTileScope(MapTileScope const& scope, bool preloadObjects = false);
+    void PreloadScopedTiles(bool loadObjects = false);
+    [[nodiscard]] MapTileScope const& GetTileScope() const { return _tileScope; }
+
+    [[nodiscard]] TickStageProfile const& GetTickProfile() const { return _tickProfile; }
+    void ResetTickProfile() { _tickProfile.Reset(); }
+
+    static void SetDefaultPathBudgetUs(uint64 budgetUs);
+    [[nodiscard]] static uint64 GetDefaultPathBudgetUs();
+    static void SetTickProfilerEnabled(bool enabled);
+    [[nodiscard]] static bool IsTickProfilerEnabled();
+
+    void SetPathBudgetUs(uint64 budgetUs)
+    {
+        _pathBudgetUs = budgetUs;
+        _hasCustomPathBudget = true;
+    }
+    [[nodiscard]] bool TryConsumePathBudget() const { return _pathBudgetUs == 0 || _pathSpentUsThisTick < _pathBudgetUs; }
+    void RecordPathSpentUs(uint64 elapsedUs);
+    [[nodiscard]] std::shared_ptr<AsyncPathResultQueue> const& GetAsyncPathResultQueue() const { return _asyncPathResults; }
+    uint64 EnqueueAsyncPath(AsyncPathRequest&& request);
+    void DrainAsyncPathResults();
+
+    [[nodiscard]] static uint16 ComputeHotEntityFlags(WorldObject const* obj);
+    [[nodiscard]] HotObserverContext BuildHotObserverContext(Player const* observer) const;
+    void RegisterSpatialEntity(WorldObject* obj);
+    void UnregisterSpatialEntity(WorldObject* obj);
+    void UpdateSpatialEntityPosition(WorldObject* obj);
+    void RefreshSpatialEntityFlags(WorldObject* obj);
+    [[nodiscard]] ZoneHotEntityTable const& GetHotEntityTable() const { return _hotEntityTable; }
+    [[nodiscard]] SpatialHashGrid const& GetSpatialHashGrid() const { return _spatialHash; }
+    void VisitVisibleObjectsForPlayer(Player& player, Position const& center, float radius, bool gobjOnly,
+        bool notifyOtherPlayers, Acore::VisibleNotifier& notifier);
+    void VisitVisibleChangesAround(WorldObject& obj, float radius, Acore::VisibleChangesNotifier& notifier);
+    void VisitCreatureRelocationPlayers(Creature& creature, float radius, Acore::CreatureRelocationNotifier& notifier);
+
     [[nodiscard]] bool AllTransportsEmpty() const; // pussywizard
     void AllTransportsRemovePassengers(); // pussywizard
     [[nodiscard]] TransportsContainer const& GetAllTransports() const { return _transports; }
@@ -599,6 +644,8 @@ private:
     void SendObjectUpdates();
 
     void UpdatePlayersRedirectKickEvent(uint32 diff);
+    void LogOutOfScopeGridAccess(char const* caller, uint32 gx, uint32 gy, ObjectGuid guid);
+    WorldObject* FindSpatialObjectByGuid(ObjectGuid guid, uint8 typeId);
 
 protected:
     // Type specific code for add/remove to/from grid
@@ -714,6 +761,22 @@ private:
 
     TimeTrackerSmall _redirectKickTimer;
     TimeTrackerSmall _lastAnnounceRedirectKickTimer;
+
+    static std::atomic<uint64> _defaultPathBudgetUs;
+    static std::atomic<bool> _tickProfilerEnabled;
+
+    MapTileScope _tileScope;
+    FrameArena _updateArena;
+    TickStageProfile _tickProfile;
+    ZoneHotEntityTable _hotEntityTable;
+    SpatialHashGrid _spatialHash;
+    float _maxEntityExtent{ 32.0f };
+    uint64 _spatialMutationEpoch{ 0 };
+    std::shared_ptr<AsyncPathResultQueue> _asyncPathResults;
+    uint64 _pathBudgetUs{ 3000 };
+    uint64 _pathSpentUsThisTick{ 0 };
+    bool _hasCustomPathBudget{ false };
+    std::bitset<MAX_NUMBER_OF_GRIDS * MAX_NUMBER_OF_GRIDS> _loggedOutOfScopeAddGrids;
 };
 
 enum InstanceResetMethod
@@ -789,7 +852,11 @@ inline void Map::Visit(Cell const& cell, TypeContainerVisitor<T, CONTAINER>& vis
     if (!IsGridLoaded(GridCoord(grid_x, grid_y)))
         return;
 
-    GetMapGrid(grid_x, grid_y)->VisitCell(cell.CellX(), cell.CellY(), visitor);
+    MapGridType* grid = GetMapGrid(grid_x, grid_y);
+    if (!grid)
+        return;
+
+    grid->VisitCell(cell.CellX(), cell.CellY(), visitor);
 }
 
 #endif

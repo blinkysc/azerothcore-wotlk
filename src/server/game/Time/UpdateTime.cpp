@@ -175,3 +175,21 @@ void WorldUpdateTime::RecordUpdateTime(Milliseconds gameTimeMs, uint32 diff, uin
         }
     }
 }
+
+TickStageProfile WorldUpdateTime::GetStageProfileSnapshot() const
+{
+    std::lock_guard<std::mutex> lock(_stageProfileMutex);
+    return _stageProfile;
+}
+
+void WorldUpdateTime::RecordStage(TickStage stage, uint64 durationUs)
+{
+    std::lock_guard<std::mutex> lock(_stageProfileMutex);
+    _stageProfile.Record(stage, durationUs);
+}
+
+void WorldUpdateTime::ResetStageProfile()
+{
+    std::lock_guard<std::mutex> lock(_stageProfileMutex);
+    _stageProfile.Reset();
+}

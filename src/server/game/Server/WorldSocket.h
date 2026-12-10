@@ -21,6 +21,7 @@
 #include "AuthCrypt.h"
 #include "Common.h"
 #include "MPSCQueue.h"
+#include "RefCountedPacketBuf.h"
 #include "Socket.h"
 #include "Util.h"
 #include "WorldPacket.h"
@@ -28,27 +29,23 @@
 #include <atomic>
 #include <boost/asio/ip/tcp.hpp>
 #include <cstddef>
+#include <utility>
 
 using boost::asio::ip::tcp;
 
-class EncryptableAndCompressiblePacket : public WorldPacket
+class QueuedWorldPacket
 {
 public:
-    EncryptableAndCompressiblePacket(WorldPacket const& packet, bool encrypt) : WorldPacket(packet), _encrypt(encrypt)
+    QueuedWorldPacket(RefCountedPacketBufPtr buf, bool encrypt, bool inWorld) noexcept
+        : Buf(std::move(buf)), Encrypt(encrypt), InWorld(inWorld)
     {
         SocketQueueLink.store(nullptr, std::memory_order_relaxed);
     }
 
-    bool NeedsEncryption() const { return _encrypt; }
-
-    bool NeedsCompression() const { return GetOpcode() == SMSG_UPDATE_OBJECT && size() > 100; }
-
-    void CompressIfNeeded();
-
-    std::atomic<EncryptableAndCompressiblePacket*> SocketQueueLink;
-
-private:
-    bool _encrypt;
+    RefCountedPacketBufPtr Buf;
+    bool Encrypt;
+    bool InWorld;
+    std::atomic<QueuedWorldPacket*> SocketQueueLink;
 };
 
 namespace WorldPackets
@@ -89,6 +86,10 @@ public:
     bool Update() final;
 
     void SendPacket(WorldPacket const& packet);
+    void SendPacket(RefCountedPacketBufPtr const& buf);
+
+    void SetInWorld(bool inWorld) { _inWorld.store(inWorld, std::memory_order_release); }
+    [[nodiscard]] bool IsInWorld() const { return _inWorld.load(std::memory_order_acquire); }
 
     void SetSendBufferSize(std::size_t sendBufferSize) { _sendBufferSize = sendBufferSize; }
     void SetMaxRecvQueuePackets(uint32 maxRecvQueuePackets) { _maxRecvQueuePackets = maxRecvQueuePackets; }
@@ -119,6 +120,7 @@ protected:
     ReadDataHandlerResult ReadDataHandler();
 
 private:
+    bool ReserveSendQueueBytes(std::size_t payloadSize);
     void CheckIpCallback(PreparedQueryResult result);
 
     /// writes network.opcode log
@@ -137,6 +139,7 @@ private:
 
     std::array<uint8, 4> _authSeed;
     AuthCrypt _authCrypt;
+    std::atomic<bool> _authCryptInitialized{false};
 
     TimePoint _LastPingTime;
     uint32 _OverSpeedPings;
@@ -147,8 +150,9 @@ private:
 
     MessageBuffer _headerBuffer;
     MessageBuffer _packetBuffer;
-    MPSCQueue<EncryptableAndCompressiblePacket, &EncryptableAndCompressiblePacket::SocketQueueLink> _bufferQueue;
+    MPSCQueue<QueuedWorldPacket, &QueuedWorldPacket::SocketQueueLink> _bufferQueue;
     std::atomic<std::size_t> _bufferQueueBytes{0};
+    std::atomic<bool> _inWorld{false};
     std::size_t _sendBufferSize;
     uint32 _maxRecvQueuePackets;
     std::size_t _maxRecvQueueBytes;

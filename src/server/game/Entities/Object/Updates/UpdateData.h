@@ -20,6 +20,7 @@
 
 #include "ByteBuffer.h"
 #include "ObjectGuid.h"
+#include <cstddef>
 
 class WorldPacket;
 
@@ -56,6 +57,8 @@ public:
     void AddOutOfRangeGUID(ObjectGuid guid);
     void AddUpdateBlock(ByteBuffer const& block);
     void AddUpdateBlock(UpdateData const& block);
+    void AddRawBlock(uint8 const* data, std::size_t size);
+    void Reserve(std::size_t bytes);
     bool BuildPacket(WorldPacket& packet);
     [[nodiscard]] bool HasData() const { return m_blockCount > 0 || !m_outOfRangeGUIDs.empty(); }
     void Clear();

@@ -28,6 +28,8 @@
 
 class Unit;
 class WorldObject;
+struct AsyncPathRequest;
+struct AsyncPathResult;
 
 // 74*4.0f=296y number_of_points*interval = max_path_len
 // this is way more than actual evade range
@@ -65,6 +67,41 @@ class PathGenerator
         // return: true if new path was calculated, false otherwise (no change needed)
         bool CalculatePath(float destX, float destY, float destZ, bool forceDest = false);
         bool CalculatePath(float x, float y, float z, float destX, float destY, float destZ, bool forceDest);
+
+        struct NavMeshSolveResult
+        {
+            PathType Type{ PATHFIND_BLANK };
+            Movement::PointsArray Points;
+            G3D::Vector3 ActualEndPosition{ G3D::Vector3::zero() };
+            bool MissingTile{ false };
+            bool MissingPoly{ false };
+        };
+
+        // Pure Detour navmesh path solver; does not access WorldObject, Map, or DynamicMapTree.
+        // Caller must provide a thread-exclusive dtNavMeshQuery initialized against navMesh.
+        static bool SolveNavMeshPath(dtNavMesh const* navMesh,
+                                     dtNavMeshQuery const* navMeshQuery,
+                                     G3D::Vector3 const& startPos,
+                                     G3D::Vector3 const& endPos,
+                                     dtQueryFilter const& filter,
+                                     uint32 pointPathLimit,
+                                     bool useStraightPath,
+                                     bool useRaycast,
+                                     NavMeshSolveResult& outResult);
+
+        // Populates an immutable value-only AsyncPathRequest from the current filter and options.
+        // Caller must attach ResultQueue before AsyncPathingPool::Enqueue(), and attach NavMeshLock
+        // when the map's dtNavMesh is not sealed/immutable.
+        [[nodiscard]] AsyncPathRequest BuildAsyncRequest(float destX, float destY, float destZ, bool forceDest = false);
+        [[nodiscard]] AsyncPathRequest BuildAsyncRequest(
+            float x, float y, float z, float destX, float destY, float destZ, bool forceDest);
+
+        // Applies a completed worker AsyncPathResult on the authoritative map thread,
+        // running NormalizePath() and optional ShortenPathUntilDist() when shortenDist > 0.
+        bool ApplyAsyncPathResult(
+            AsyncPathResult const& result, float destX, float destY, float destZ, float shortenDist = 0.0f);
+        bool ApplyAsyncPathResult(
+            AsyncPathResult&& result, float destX, float destY, float destZ, float shortenDist = 0.0f);
         [[nodiscard]] bool IsInvalidDestinationZ(Unit const* target) const;
         [[nodiscard]] bool IsWalkableClimb(float const* v1, float const* v2) const;
         [[nodiscard]] bool IsWalkableClimb(float x, float y, float z, float destX, float destY, float destZ) const;
@@ -180,6 +217,8 @@ class PathGenerator
                               float* smoothPath, int* smoothPathSize, uint32 smoothPathMaxSize);
 
         void AddFarFromPolyFlags(bool startFarFromPoly, bool endFarFromPoly);
+        bool ApplyAsyncPathResultImpl(AsyncPathResult const& result, Movement::PointsArray* movablePoints,
+                                      float destX, float destY, float destZ, float shortenDist);
 };
 
 #endif

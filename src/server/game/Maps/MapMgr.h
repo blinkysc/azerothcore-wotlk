@@ -152,6 +152,9 @@ public:
 
     MapUpdater* GetMapUpdater() { return &m_updater; }
 
+    void CollectTickProfiles(TickStageProfile& outProfile, bool reset = false);
+    bool ConfigureZoneTileScope(uint32 mapId, MapTileScope const& scope, bool preloadObjects = false);
+
     template<typename Worker>
     void DoForAllMaps(Worker&& worker);
 
@@ -176,6 +179,9 @@ private:
     InstanceIds _instanceIds;
     uint32 _nextInstanceId;
     MapUpdater m_updater;
+    TickStageProfile _tickProfile;
+    mutable std::mutex _profileMutex;
+    TickStageProfile _publishedTickProfile;
 };
 
 template<typename Worker>

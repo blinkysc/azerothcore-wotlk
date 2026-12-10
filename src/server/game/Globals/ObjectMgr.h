@@ -24,6 +24,7 @@
 #include "Creature.h"
 #include "DatabaseEnv.h"
 #include "GameObject.h"
+#include "GuidMgr.h"
 #include "ItemTemplate.h"
 #include "Log.h"
 #include "Mail.h"
@@ -36,6 +37,7 @@
 #include "TemporarySummon.h"
 #include "Trainer.h"
 #include "VehicleDefines.h"
+#include <atomic>
 #include <functional>
 #include <limits>
 #include <map>
@@ -737,6 +739,7 @@ class PlayerDumpReader;
 
 class ObjectMgr
 {
+    friend class ObjectMgrSealedTest;
     friend class PlayerDumpReader;
 
 private:
@@ -745,6 +748,9 @@ private:
 
 public:
     static ObjectMgr* instance();
+
+    void Seal();
+    [[nodiscard]] bool IsSealed() const { return _sealed.load(std::memory_order_acquire); }
 
     typedef std::unordered_map<uint32, Item*> ItemMap;
 
@@ -996,7 +1002,8 @@ public:
         return &_goQuestInvolvedRelations;
     }
 
-    QuestRelationBounds GetGOQuestRelationBounds(uint32 go_entry)
+    QuestRelationBounds GetGOQuestRelationBounds(uint32 go_entry);
+    [[nodiscard]] QuestRelationBounds GetBaseGOQuestRelationBounds(uint32 go_entry) const
     {
         return _goQuestRelations.equal_range(go_entry);
     }
@@ -1016,7 +1023,8 @@ public:
         return &_creatureQuestInvolvedRelations;
     }
 
-    QuestRelationBounds GetCreatureQuestRelationBounds(uint32 creature_entry)
+    QuestRelationBounds GetCreatureQuestRelationBounds(uint32 creature_entry);
+    [[nodiscard]] QuestRelationBounds GetBaseCreatureQuestRelationBounds(uint32 creature_entry) const
     {
         return _creatureQuestRelations.equal_range(creature_entry);
     }
@@ -1148,7 +1156,7 @@ public:
     inline ObjectGuidGeneratorBase& GetGenerator()
     {
         static_assert(ObjectGuidTraits<type>::Global, "Only global guid can be generated in ObjectMgr context");
-        return GetGuidSequenceGenerator<type>();
+        return sGuidMgr->GetGenerator<type>();
     }
 
     uint32 GenerateAuctionID();
@@ -1243,16 +1251,19 @@ public:
         return nullptr;
     }
     [[nodiscard]] CreatureDataContainer const& GetAllCreatureData() const { return _creatureDataStore; }
-    [[nodiscard]] CreatureData const* GetCreatureData(ObjectGuid::LowType spawnId) const
+    [[nodiscard]] CreatureData const* GetBaseCreatureData(ObjectGuid::LowType spawnId) const
     {
         CreatureDataContainer::const_iterator itr = _creatureDataStore.find(spawnId);
-        if (itr == _creatureDataStore.end()) return nullptr;
+        if (itr == _creatureDataStore.end())
+            return nullptr;
+
         return &itr->second;
     }
+    [[nodiscard]] CreatureData const* GetCreatureData(ObjectGuid::LowType spawnId) const;
 
     [[nodiscard]] CreatureSparringContainer const& GetSparringData() const { return _creatureSparringStore; }
 
-    CreatureData& NewOrExistCreatureData(ObjectGuid::LowType spawnId) { return _creatureDataStore[spawnId]; }
+    CreatureData& NewOrExistCreatureData(ObjectGuid::LowType spawnId);
     /**
      * @brief Loads a single creature spawn entry from the database into the data store cache.
      *
@@ -1278,12 +1289,7 @@ public:
     }
 
     [[nodiscard]] GameObjectDataContainer const& GetAllGOData() const { return _gameObjectDataStore; }
-    [[nodiscard]] GameObjectData const* GetGameObjectData(ObjectGuid::LowType spawnId) const
-    {
-        GameObjectDataContainer::const_iterator itr = _gameObjectDataStore.find(spawnId);
-        if (itr == _gameObjectDataStore.end()) return nullptr;
-            return &itr->second;
-    }
+    [[nodiscard]] GameObjectData const* GetGameObjectData(ObjectGuid::LowType spawnId) const;
     [[nodiscard]] SpawnData const* GetSpawnData(SpawnObjectType type, ObjectGuid::LowType spawnId) const;
 
     [[nodiscard]] SpawnGroupTemplateData const* GetSpawnGroupData(uint32 groupId) const
@@ -1371,7 +1377,7 @@ public:
     }
     [[nodiscard]] QuestGreeting const* GetQuestGreeting(TypeID type, uint32 id) const;
 
-    GameObjectData& NewGOData(ObjectGuid::LowType guid) { return _gameObjectDataStore[guid]; }
+    GameObjectData& NewGOData(ObjectGuid::LowType guid);
     /**
      * @brief Loads a single gameobject spawn entry from the database into the data store cache.
      *
@@ -1411,7 +1417,7 @@ public:
     [[nodiscard]] std::string GetAcoreString(uint32 entry, LocaleConstant locale) const;
     [[nodiscard]] std::string GetAcoreStringForDBCLocale(uint32 entry) const { return GetAcoreString(entry, DBCLocaleIndex); }
     [[nodiscard]] LocaleConstant GetDBCLocaleIndex() const { return DBCLocaleIndex; }
-    void SetDBCLocaleIndex(LocaleConstant locale) { DBCLocaleIndex = locale; }
+    void SetDBCLocaleIndex(LocaleConstant locale);
 
     // grid objects
     void AddCreatureToGrid(ObjectGuid::LowType guid, CreatureData const* data);
@@ -1462,7 +1468,7 @@ public:
     Trainer::Trainer* GetTrainer(uint32 creatureId);
     std::vector<Trainer::Trainer const*> const& GetClassTrainers(uint8 classId) const { return _classTrainers.at(classId); }
 
-    [[nodiscard]] VendorItemData const* GetNpcVendorItemList(uint32 entry) const
+    [[nodiscard]] VendorItemData const* GetBaseNpcVendorItemList(uint32 entry) const
     {
         CacheVendorItemContainer::const_iterator iter = _cacheVendorItemStore.find(entry);
         if (iter == _cacheVendorItemStore.end())
@@ -1470,6 +1476,7 @@ public:
 
         return &iter->second;
     }
+    [[nodiscard]] VendorItemData const* GetNpcVendorItemList(uint32 entry) const;
 
     void AddVendorItem(uint32 entry, uint32 item, uint32 maxcount, uint32 incrtime, uint32 extendedCost, bool persist = true); // for event
     bool RemoveVendorItem(uint32 entry, uint32 item, bool persist = true); // for event
@@ -1545,29 +1552,15 @@ public:
 
     [[nodiscard]] uint32 GetQuestMoneyReward(uint8 level, uint32 questMoneyDifficulty) const;
 private:
-    // first free id for selected id type
-    uint32 _auctionId; // pussywizard: accessed by a single thread
-    uint64 _equipmentSetGuid; // pussywizard: accessed by a single thread
-    uint32 _mailId;
-    std::mutex _mailIdMutex;
-    uint32 _hiPetNumber;
-    std::mutex _hiPetNumberMutex;
+    bool RejectIfSealed(char const* caller) const;
+    void SetSealedForTest(bool sealed) { _sealed.store(sealed, std::memory_order_release); }
 
-    ObjectGuid::LowType _creatureSpawnId;
-    ObjectGuid::LowType _gameObjectSpawnId;
+    std::atomic<bool> _sealed{ false };
 
-    // first free low guid for selected guid type
-    template<HighGuid high>
-    inline ObjectGuidGeneratorBase& GetGuidSequenceGenerator()
-    {
-        auto itr = _guidGenerators.find(high);
-        if (itr == _guidGenerators.end())
-            itr = _guidGenerators.insert(std::make_pair(high, std::unique_ptr<ObjectGuidGenerator<high>>(new ObjectGuidGenerator<high>()))).first;
-
-        return *itr->second;
-    }
-
-    std::map<HighGuid, std::unique_ptr<ObjectGuidGeneratorBase>> _guidGenerators;
+    // References to GuidMgr's atomic counters (kept for PlayerDumpReader friend compatibility; never dirty ObjectMgr CoW pages)
+    std::atomic<uint64>& _equipmentSetGuid;
+    std::atomic<uint32>& _mailId;
+    std::atomic<uint32>& _hiPetNumber;
 
     QuestMap _questTemplates;
     std::vector<Quest*> _questTemplatesFast; // pussywizard

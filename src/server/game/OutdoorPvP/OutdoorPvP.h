@@ -19,11 +19,20 @@
 #define OUTDOOR_PVP_H_
 
 #include "SharedDefines.h"
-#include "ZoneScript.h"
 #include "WorldStatePackets.h"
+#include "ZoneScript.h"
 #include <array>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 class GameObject;
+class Map;
+struct CreatureData;
+struct GameObjectData;
 
 enum OutdoorPvPTypes
 {
@@ -190,7 +199,7 @@ class OutdoorPvP : public ZoneScript
 
 public:
     // ctor
-    OutdoorPvP() = default;
+    OutdoorPvP();
 
     // dtor
     ~OutdoorPvP() override;
@@ -247,6 +256,24 @@ public:
     OPvPCapturePointMap const& GetCapturePoints() const { return _capturePoints; }
     OPvPCapturePoint* GetCapturePoint(ObjectGuid::LowType spawnId) const;
 
+    ObjectGuid::LowType AddDynamicGameObjectData(uint32 entry, uint32 mapId, float x, float y, float z, float o,
+        uint32 spawntimeDelay = 0, float rotation0 = 0.0f, float rotation1 = 0.0f, float rotation2 = 0.0f, float rotation3 = 0.0f);
+    ObjectGuid::LowType AddDynamicCreatureData(uint32 entry, uint32 mapId, float x, float y, float z, float o,
+        uint32 spawntimeDelay = 0);
+    void DeleteDynamicGameObjectData(ObjectGuid::LowType spawnId);
+    void DeleteDynamicCreatureData(ObjectGuid::LowType spawnId);
+    void SweepRetiredDynamicData();
+    void SuppressOwnedGridCreature(ObjectGuid::LowType spawnId);
+    void UnsuppressOwnedGridCreature(ObjectGuid::LowType spawnId);
+
+    [[nodiscard]] static CreatureData const* GetDynamicCreatureData(ObjectGuid::LowType spawnId);
+    [[nodiscard]] static GameObjectData const* GetDynamicGameObjectData(ObjectGuid::LowType spawnId);
+    static void GetDynamicGridSpawns(uint16 mapId, uint8 spawnMode, uint32 gridId,
+        std::set<ObjectGuid::LowType>& outCreatures, std::set<ObjectGuid::LowType>& outGameObjects);
+    static void SuppressGridCreature(ObjectGuid::LowType spawnId);
+    static void UnsuppressGridCreature(ObjectGuid::LowType spawnId);
+    [[nodiscard]] static bool IsGridCreatureSuppressed(ObjectGuid::LowType spawnId);
+
 protected:
     void BroadcastPacket(WorldPacket& data) const;
 
@@ -275,6 +302,12 @@ protected:
     Map* _map{};
     std::unordered_map<ObjectGuid::LowType, GameObject*> _goScriptStore;
     std::unordered_map<ObjectGuid::LowType, Creature*> _creatureScriptStore;
+    mutable std::mutex _dynamicDataLock;
+    std::unordered_map<ObjectGuid::LowType, std::unique_ptr<CreatureData>> _dynamicCreatureData;
+    std::unordered_map<ObjectGuid::LowType, std::unique_ptr<GameObjectData>> _dynamicGameObjectData;
+    std::vector<std::unique_ptr<CreatureData>> _retiredCreatureData;
+    std::vector<std::unique_ptr<GameObjectData>> _retiredGameObjectData;
+    std::unordered_set<ObjectGuid::LowType> _suppressedGridCreatures;
 };
 
 #endif /*OUTDOOR_PVP_H_*/

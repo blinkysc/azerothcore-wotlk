@@ -37,6 +37,15 @@ using namespace Acore::ChatCommands;
 using GameObjectSpawnId = Variant<Hyperlink<gameobject>, ObjectGuid::LowType>;
 using GameObjectEntry = Variant<Hyperlink<gameobject_entry>, uint32>;
 
+static bool RejectIfObjectMgrSealed(ChatHandler* handler)
+{
+    if (!sObjectMgr->IsSealed())
+        return false;
+
+    handler->SendErrorMessage("ObjectMgr is sealed (read-only mode); command disabled.");
+    return true;
+}
+
 class gobject_commandscript : public CommandScript
 {
 public:
@@ -92,6 +101,9 @@ public:
     //spawn go
     static bool HandleGameObjectAddCommand(ChatHandler* handler, GameObjectEntry objectId, Optional<int32> spawnTimeSecs)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (!objectId)
             return false;
 
@@ -155,6 +167,9 @@ public:
 
     static bool HandleGameObjectLoadCommand(ChatHandler* handler, GameObjectSpawnId spawnId)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (!spawnId)
             return false;
 
@@ -352,6 +367,9 @@ public:
     //delete object by selection or guid
     static bool HandleGameObjectDeleteCommand(ChatHandler* handler, GameObjectSpawnId spawnId)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         GameObject* object = handler->GetObjectFromPlayerMapByDbGuid(spawnId);
         if (!object)
         {
@@ -384,6 +402,9 @@ public:
     //turn selected object
     static bool HandleGameObjectTurnCommand(ChatHandler* handler, GameObjectSpawnId guidLow, Optional<float> oz, Optional<float> oy, Optional<float> ox)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (!guidLow)
             return false;
 
@@ -422,6 +443,9 @@ public:
     //move selected object
     static bool HandleGameObjectMoveCommand(ChatHandler* handler, GameObjectSpawnId guidLow, Optional<std::array<float,3>> xyz)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (!guidLow)
             return false;
 
@@ -477,6 +501,9 @@ public:
     //set phasemask for selected object
     static bool HandleGameObjectSetPhaseCommand(ChatHandler* handler, GameObjectSpawnId guidLow, uint32 phaseMask)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (!guidLow)
             return false;
 

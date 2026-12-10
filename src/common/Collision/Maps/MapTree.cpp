@@ -92,7 +92,7 @@ namespace VMAP
     }
 
     StaticMapTree::StaticMapTree(uint32 mapID, std::string const& basePath)
-        : iMapID(mapID), iIsTiled(false), iTreeValues(0), iBasePath(basePath)
+        : iMapID(mapID), iIsTiled(false), iTreeValues(nullptr), iNTreeValues(0), iBasePath(basePath)
     {
         if (iBasePath.length() > 0 && iBasePath[iBasePath.length() - 1] != '/' && iBasePath[iBasePath.length() - 1] != '\\')
         {
@@ -262,6 +262,9 @@ namespace VMAP
 
     bool StaticMapTree::InitMap(std::string const& fname)
     {
+        if (IsSealed())
+            return false;
+
         //VMAP_DEBUG_LOG(LOG_FILTER_MAPS, "StaticMapTree::InitMap() : initializing StaticMapTree '{}'", fname);
         bool success = false;
         std::string fullname = iBasePath + fname;
@@ -314,6 +317,9 @@ namespace VMAP
 
     void StaticMapTree::UnloadMap()
     {
+        if (IsSealed())
+            return;
+
         iLoadedTiles.clear();
     }
 
@@ -321,6 +327,15 @@ namespace VMAP
 
     bool StaticMapTree::LoadMapTile(uint32 tileX, uint32 tileY)
     {
+        if (IsSealed())
+        {
+            if (iLoadedTiles.contains(packTileID(tileX, tileY)))
+                return true;
+
+            LOG_DEBUG("maps", "StaticMapTree::LoadMapTile() : tree is sealed, ignoring unloaded tile [{}, {}] on map {}", tileX, tileY, iMapID);
+            return false;
+        }
+
         if (!iIsTiled)
         {
             // currently, core creates grids for all maps, whether it has terrain tiles or not
@@ -421,6 +436,9 @@ namespace VMAP
 
     void StaticMapTree::UnloadMapTile(uint32 tileX, uint32 tileY)
     {
+        if (IsSealed())
+            return;
+
         uint32 tileID = packTileID(tileX, tileY);
         loadedTileMap::iterator tile = iLoadedTiles.find(tileID);
         if (tile == iLoadedTiles.end())

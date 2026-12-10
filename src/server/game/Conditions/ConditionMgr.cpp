@@ -1090,11 +1090,18 @@ ConditionList ConditionMgr::GetConditionsForObjectVisibility(WorldObject const* 
 {
     ConditionList cond;
 
+    if (_objectVisibilityConditionEntries.empty())
+        return cond;
+
     if (!object->IsCreature() && !object->IsGameObject())
         return cond;
 
-    uint32 entry = object->GetEntry();
-    uint32 sourceGroup = object->IsGameObject() ? 1 : 0;
+    uint32 const entry = object->GetEntry();
+    bool const isGameObject = object->IsGameObject();
+    if (!HasObjectVisibilityConditions(entry, isGameObject))
+        return cond;
+
+    uint32 const sourceGroup = isGameObject ? 1 : 0;
 
     auto itrBucket = ObjectVisibilityConditionStore.find(std::make_pair(entry, sourceGroup));
     if (itrBucket == ObjectVisibilityConditionStore.end())
@@ -1121,6 +1128,15 @@ ConditionList ConditionMgr::GetConditionsForObjectVisibility(WorldObject const* 
     }
 
     return cond;
+}
+
+bool ConditionMgr::HasObjectVisibilityConditions(uint32 entry, bool isGameObject) const
+{
+    if (_objectVisibilityConditionEntries.empty())
+        return false;
+
+    uint64 const key = (static_cast<uint64>(entry) << 1) | (isGameObject ? UI64LIT(1) : UI64LIT(0));
+    return _objectVisibilityConditionEntries.contains(key);
 }
 
 void ConditionMgr::LoadConditions(bool isReload)
@@ -1358,6 +1374,9 @@ void ConditionMgr::LoadConditions(bool isReload)
             case CONDITION_SOURCE_TYPE_OBJECT_VISIBILITY:
             {
                 ObjectVisibilityConditionStore[std::make_pair(uint32(cond->SourceEntry), cond->SourceGroup)][cond->SourceId].push_back(cond);
+                uint64 const visKey = (static_cast<uint64>(uint32(cond->SourceEntry)) << 1) |
+                                      (cond->SourceGroup ? UI64LIT(1) : UI64LIT(0));
+                _objectVisibilityConditionEntries.insert(visKey);
                 valid = true;
                 ++count;
                 continue; // do not add to AllocatedMemoryStore to avoid double-deleting
@@ -2731,6 +2750,7 @@ void ConditionMgr::Clean()
     }
 
     ObjectVisibilityConditionStore.clear();
+    _objectVisibilityConditionEntries.clear();
 
     // this is a BIG hack, feel free to fix it if you can figure out the ConditionMgr ;)
     for (std::list<Condition*>::const_iterator itr = AllocatedMemoryStore.begin(); itr != AllocatedMemoryStore.end(); ++itr) delete *itr;

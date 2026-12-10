@@ -89,39 +89,52 @@ void VisibleNotifier::SendToSelf()
         i_player.GetInitialVisiblePackets(*it);
 }
 
+void VisibleChangesNotifier::VisitPlayer(Player* player)
+{
+    if (player == &i_object)
+        return;
+
+    player->UpdateVisibilityOf(&i_object);
+
+    if (player->HasSharedVision())
+        for (SharedVisionList::const_iterator i = player->GetSharedVisionList().begin(); i != player->GetSharedVisionList().end(); ++i)
+            if ((*i)->m_seer == player)
+                (*i)->UpdateVisibilityOf(&i_object);
+}
+
+void VisibleChangesNotifier::VisitCreature(Creature* creature)
+{
+    if (creature->HasSharedVision())
+        for (SharedVisionList::const_iterator i = creature->GetSharedVisionList().begin(); i != creature->GetSharedVisionList().end(); ++i)
+            if ((*i)->m_seer == creature)
+                (*i)->UpdateVisibilityOf(&i_object);
+}
+
+void VisibleChangesNotifier::VisitDynamicObject(DynamicObject* dynObj)
+{
+    if (dynObj->GetCasterGUID().IsPlayer())
+        if (Unit* caster = dynObj->GetCaster())
+            if (Player* player = caster->ToPlayer())
+                if (player->m_seer == dynObj)
+                    player->UpdateVisibilityOf(&i_object);
+}
+
 void VisibleChangesNotifier::Visit(PlayerMapType& m)
 {
     for (PlayerMapType::iterator iter = m.begin(); iter != m.end(); ++iter)
-    {
-        if (iter->GetSource() == &i_object)
-            continue;
-
-        iter->GetSource()->UpdateVisibilityOf(&i_object);
-
-        if (iter->GetSource()->HasSharedVision())
-            for (SharedVisionList::const_iterator i = iter->GetSource()->GetSharedVisionList().begin(); i != iter->GetSource()->GetSharedVisionList().end(); ++i)
-                if ((*i)->m_seer == iter->GetSource())
-                    (*i)->UpdateVisibilityOf(&i_object);
-    }
+        VisitPlayer(iter->GetSource());
 }
 
 void VisibleChangesNotifier::Visit(CreatureMapType& m)
 {
     for (CreatureMapType::iterator iter = m.begin(); iter != m.end(); ++iter)
-        if (iter->GetSource()->HasSharedVision())
-            for (SharedVisionList::const_iterator i = iter->GetSource()->GetSharedVisionList().begin(); i != iter->GetSource()->GetSharedVisionList().end(); ++i)
-                if ((*i)->m_seer == iter->GetSource())
-                    (*i)->UpdateVisibilityOf(&i_object);
+        VisitCreature(iter->GetSource());
 }
 
 void VisibleChangesNotifier::Visit(DynamicObjectMapType& m)
 {
     for (DynamicObjectMapType::iterator iter = m.begin(); iter != m.end(); ++iter)
-        if (iter->GetSource()->GetCasterGUID().IsPlayer())
-            if (Unit* caster = iter->GetSource()->GetCaster())
-                if (Player* player = caster->ToPlayer())
-                    if (player->m_seer == iter->GetSource())
-                        player->UpdateVisibilityOf(&i_object);
+        VisitDynamicObject(iter->GetSource());
 }
 
 inline void CreatureUnitRelocationWorker(Creature* c, Unit* u)
@@ -154,20 +167,21 @@ void PlayerRelocationNotifier::Visit(PlayerMapType& m)
     }
 }
 
+void CreatureRelocationNotifier::VisitPlayer(Player* player)
+{
+    // NOTIFY_VISIBILITY_CHANGED does not guarantee that player will do it himself (because distance is also checked), but screw it, it's not that important
+    if (!player->m_seer->isNeedNotify(NOTIFY_VISIBILITY_CHANGED))
+        player->UpdateVisibilityOf(&i_creature);
+
+    // NOTIFY_AI_RELOCATION does not guarantee that player will do it himself (because distance is also checked), but screw it, it's not that important
+    if (!player->m_seer->isNeedNotify(NOTIFY_AI_RELOCATION) && !i_creature.IsMoveInLineOfSightStrictlyDisabled())
+        CreatureUnitRelocationWorker(&i_creature, player);
+}
+
 void CreatureRelocationNotifier::Visit(PlayerMapType& m)
 {
     for (PlayerMapType::iterator iter = m.begin(); iter != m.end(); ++iter)
-    {
-        Player* player = iter->GetSource();
-
-        // NOTIFY_VISIBILITY_CHANGED does not guarantee that player will do it himself (because distance is also checked), but screw it, it's not that important
-        if (!player->m_seer->isNeedNotify(NOTIFY_VISIBILITY_CHANGED))
-            player->UpdateVisibilityOf(&i_creature);
-
-        // NOTIFY_AI_RELOCATION does not guarantee that player will do it himself (because distance is also checked), but screw it, it's not that important
-        if (!player->m_seer->isNeedNotify(NOTIFY_AI_RELOCATION) && !i_creature.IsMoveInLineOfSightStrictlyDisabled())
-            CreatureUnitRelocationWorker(&i_creature, player);
-    }
+        VisitPlayer(iter->GetSource());
 }
 
 void AIRelocationNotifier::Visit(CreatureMapType& m)
@@ -212,7 +226,10 @@ void MessageDistDeliverer::Visit(VisiblePlayersMap const& m)
         if (skipped_receiver == target)
             continue;
 
-        target->SendDirectMessage(i_message);
+        if (!i_sharedBuf)
+            i_sharedBuf = RefCountedPacketBuf::Create(*i_message);
+
+        target->SendDirectMessage(i_message, i_sharedBuf);
     }
 }
 

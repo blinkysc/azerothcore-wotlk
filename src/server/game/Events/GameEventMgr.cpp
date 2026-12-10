@@ -35,7 +35,18 @@
 #include "WorldSessionMgr.h"
 #include "WorldState.h"
 #include "WorldStatePackets.h"
+#include <algorithm>
 #include <chrono>
+
+struct GameEventMgr::EventVendorDataHolder
+{
+    VendorItemData Data;
+
+    ~EventVendorDataHolder()
+    {
+        Data.Clear();
+    }
+};
 
 GameEventMgr* GameEventMgr::instance()
 {
@@ -253,6 +264,7 @@ void GameEventMgr::LoadEventVendors()
 
     uint32 count = 0;
     std::unordered_set<uint8> processedEvents;
+    std::unordered_set<uint32> affectedVendorEntries;
 
     do
     {
@@ -269,11 +281,13 @@ void GameEventMgr::LoadEventVendors()
         // Clear existing vendors for this event only once
         if (processedEvents.find(eventId) == processedEvents.end())
         {
-            // Remove vendor items from in-memory data
-            for (auto& entry : _gameEventVendors[eventId])
+            // Remove vendor items from in-memory overlay
+            for (auto const& entry : _gameEventVendors[eventId])
             {
-                sObjectMgr->RemoveVendorItem(entry.Entry, entry.Item, false);
+                RemoveEventVendorItem(entry.Entry, entry.Item, false);
+                affectedVendorEntries.insert(entry.Entry);
             }
+
             _gameEventVendors[eventId].clear();
             processedEvents.insert(eventId);
         }
@@ -310,14 +324,20 @@ void GameEventMgr::LoadEventVendors()
             continue;
         }
 
-        // Add the item to the vendor if event is active
+        // Add the item to the vendor overlay if event is active
         if (IsEventActive(eventId))
-            sObjectMgr->AddVendorItem(newEntry.Entry, newEntry.Item, newEntry.MaxCount, newEntry.Incrtime, newEntry.ExtendedCost, false);
+        {
+            AddEventVendorItem(newEntry, false);
+            affectedVendorEntries.insert(newEntry.Entry);
+        }
 
         vendors.push_back(newEntry);
 
         ++count;
     } while (result->NextRow());
+
+    for (uint32 creatureEntry : affectedVendorEntries)
+        RebuildEventVendorItemsForEntry(creatureEntry);
 
     LOG_INFO("server.loading", ">> Loaded {} Vendor Additions In Game Events in {} ms", count, GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
@@ -1437,13 +1457,19 @@ void GameEventMgr::UpdateBattlegroundSettings()
 
 void GameEventMgr::UpdateEventNPCVendor(uint16 eventId, bool activate)
 {
+    std::unordered_set<uint32> affectedEntries;
     for (NPCVendorList::iterator itr = _gameEventVendors[eventId].begin(); itr != _gameEventVendors[eventId].end(); ++itr)
     {
         if (activate)
-            sObjectMgr->AddVendorItem(itr->Entry, itr->Item, itr->MaxCount, itr->Incrtime, itr->ExtendedCost, false);
+            AddEventVendorItem(*itr, false);
         else
-            sObjectMgr->RemoveVendorItem(itr->Entry, itr->Item, false);
+            RemoveEventVendorItem(itr->Entry, itr->Item, false);
+
+        affectedEntries.insert(itr->Entry);
     }
+
+    for (uint32 creatureEntry : affectedEntries)
+        RebuildEventVendorItemsForEntry(creatureEntry);
 }
 
 void GameEventMgr::GameEventSpawn(int16 eventId)
@@ -1459,10 +1485,10 @@ void GameEventMgr::GameEventSpawn(int16 eventId)
 
     for (GuidLowList::iterator itr = GameEventCreatureGuids[internal_event_id].begin(); itr != GameEventCreatureGuids[internal_event_id].end(); ++itr)
     {
-        // Add to correct cell
+        // Add to active event grid overlay
         if (CreatureData const* data = sObjectMgr->GetCreatureData(*itr))
         {
-            sObjectMgr->AddCreatureToGrid(*itr, data);
+            AddEventCreatureToGrid(*itr, data);
 
             // Spawn if necessary (loaded grids only)
             Map* map = sMapMgr->CreateBaseMap(data->mapid);
@@ -1485,10 +1511,10 @@ void GameEventMgr::GameEventSpawn(int16 eventId)
 
     for (GuidLowList::iterator itr = GameEventGameobjectGuids[internal_event_id].begin(); itr != GameEventGameobjectGuids[internal_event_id].end(); ++itr)
     {
-        // Add to correct cell
+        // Add to active event grid overlay
         if (GameObjectData const* data = sObjectMgr->GetGameObjectData(*itr))
         {
-            sObjectMgr->AddGameobjectToGrid(*itr, data);
+            AddEventGameobjectToGrid(*itr, data);
             // Spawn if necessary (loaded grids only)
             // this base map checked as non-instanced and then only existed
             Map* map = sMapMgr->CreateBaseMap(data->mapid);
@@ -1536,10 +1562,10 @@ void GameEventMgr::GameEventUnspawn(int16 eventId)
         if (eventId > 0 && HasCreatureActiveEventExcept(*itr, eventId))
             continue;
 
-        // Remove the creature from grid
+        // Remove the creature from active event grid overlay
         if (CreatureData const* data = sObjectMgr->GetCreatureData(*itr))
         {
-            sObjectMgr->RemoveCreatureFromGrid(*itr, data);
+            RemoveEventCreatureFromGrid(*itr, data);
 
             sMapMgr->DoForAllMapsWithMapId(data->mapid, [&itr](Map* map)
             {
@@ -1566,10 +1592,10 @@ void GameEventMgr::GameEventUnspawn(int16 eventId)
         // check if it's needed by another event, if so, don't remove
         if (eventId > 0 && HasGameObjectActiveEventExcept(*itr, eventId))
             continue;
-        // Remove the gameobject from grid
+        // Remove the gameobject from active event grid overlay
         if (GameObjectData const* data = sObjectMgr->GetGameObjectData(*itr))
         {
-            sObjectMgr->RemoveGameobjectFromGrid(*itr, data);
+            RemoveEventGameobjectFromGrid(*itr, data);
 
             sMapMgr->DoForAllMapsWithMapId(data->mapid, [&itr](Map* map)
             {
@@ -1599,13 +1625,12 @@ void GameEventMgr::ChangeEquipOrModel(int16 eventId, bool activate)
 {
     for (ModelEquipList::iterator itr = _gameEventModelEquip[eventId].begin(); itr != _gameEventModelEquip[eventId].end(); ++itr)
     {
-        // Remove the creature from grid
-        CreatureData const* data = sObjectMgr->GetCreatureData(itr->first);
-        if (!data)
+        CreatureData const* baseData = sObjectMgr->GetBaseCreatureData(itr->first);
+        if (!baseData)
             continue;
 
         // Update if spawned
-        sMapMgr->DoForAllMapsWithMapId(data->mapid, [&itr, activate](Map* map)
+        sMapMgr->DoForAllMapsWithMapId(baseData->mapid, [&itr, activate](Map* map)
         {
             auto creatureBounds = map->GetCreatureBySpawnIdStore().equal_range(itr->first);
             for (auto itr2 = creatureBounds.first; itr2 != creatureBounds.second; ++itr2)
@@ -1634,20 +1659,33 @@ void GameEventMgr::ChangeEquipOrModel(int16 eventId, bool activate)
             }
         });
 
-        // now last step: put in data
-        // just to have write access to it
-        CreatureData& data2 = sObjectMgr->NewOrExistCreatureData(itr->first);
+        // Store an immutable model/equipment override snapshot in GameEventMgr without mutating
+        // ObjectMgr's CreatureData store or live Creature::m_creatureData pointers in-place.
+        // Preserve itr->second.ModelIdPrev / EquipementIdPrev captured from live creatures above.
         if (activate)
         {
-            itr->second.ModelIdPrev = data2.displayid;
-            itr->second.EquipementIdPrev = data2.equipmentId;
-            data2.displayid = itr->second.ModelId;
-            data2.equipmentId = itr->second.EquipmentId;
+            std::unique_ptr<CreatureData> nextOverride = std::make_unique<CreatureData>(*baseData);
+            nextOverride->displayid = itr->second.ModelId;
+            nextOverride->equipmentId = static_cast<int8>(itr->second.EquipmentId);
+
+            std::unique_lock<std::shared_mutex> lock(_overlayLock);
+            auto existing = _activeEventCreatureOverrides.find(itr->first);
+            if (existing != _activeEventCreatureOverrides.end())
+                _retiredCreatureOverrides.push_back(std::move(existing->second));
+
+            _activeEventCreatureOverrides[itr->first] = std::move(nextOverride);
+            _activeCreatureOverrideCount.store(static_cast<uint32>(_activeEventCreatureOverrides.size()), std::memory_order_release);
         }
         else
         {
-            data2.displayid = itr->second.ModelIdPrev;
-            data2.equipmentId = itr->second.EquipementIdPrev;
+            std::unique_lock<std::shared_mutex> lock(_overlayLock);
+            auto existing = _activeEventCreatureOverrides.find(itr->first);
+            if (existing != _activeEventCreatureOverrides.end())
+            {
+                _retiredCreatureOverrides.push_back(std::move(existing->second));
+                _activeEventCreatureOverrides.erase(existing);
+                _activeCreatureOverrideCount.store(static_cast<uint32>(_activeEventCreatureOverrides.size()), std::memory_order_release);
+            }
         }
     }
 }
@@ -1710,57 +1748,70 @@ bool GameEventMgr::HasGameObjectActiveEventExcept(ObjectGuid::LowType go_guid, u
 
 void GameEventMgr::UpdateEventQuests(uint16 eventId, bool activate)
 {
-    QuestRelList::iterator itr;
-    for (itr = _gameEventCreatureQuests[eventId].begin(); itr != _gameEventCreatureQuests[eventId].end(); ++itr)
+    std::unordered_set<uint32> affectedCreatures;
+    std::unordered_set<uint32> affectedGOs;
+
+    auto insertUnique = [](EventQuestRelations& target, uint32 entry, uint32 questId)
     {
-        QuestRelations* CreatureQuestMap = sObjectMgr->GetCreatureQuestRelationMap();
-        if (activate)                                           // Add the pair(id, quest) to the multimap
-            CreatureQuestMap->insert(QuestRelations::value_type(itr->first, itr->second));
-        else
+        auto range = target.equal_range(entry);
+        for (auto it = range.first; it != range.second; ++it)
         {
-            if (!HasCreatureQuestActiveEventExcept(itr->second, eventId))
+            if (it->second == questId)
+                return;
+        }
+
+        target.emplace(entry, questId);
+    };
+
+    auto eraseAll = [](EventQuestRelations& target, uint32 entry, uint32 questId)
+    {
+        auto range = target.equal_range(entry);
+        for (auto it = range.first; it != range.second; )
+        {
+            if (it->second == questId)
+                it = target.erase(it);
+            else
+                ++it;
+        }
+    };
+
+    {
+        std::unique_lock<std::shared_mutex> lock(_overlayLock);
+
+        for (QuestRelList::iterator itr = _gameEventCreatureQuests[eventId].begin(); itr != _gameEventCreatureQuests[eventId].end(); ++itr)
+        {
+            if (activate)
             {
-                // Remove the pair(id, quest) from the multimap
-                QuestRelations::iterator qitr = CreatureQuestMap->find(itr->first);
-                if (qitr == CreatureQuestMap->end())
-                    continue;
-                QuestRelations::iterator lastElement = CreatureQuestMap->upper_bound(itr->first);
-                for (; qitr != lastElement; ++qitr)
-                {
-                    if (qitr->second == itr->second)
-                    {
-                        CreatureQuestMap->erase(qitr);          // iterator is now no more valid
-                        break;                                  // but we can exit loop since the element is found
-                    }
-                }
+                insertUnique(_activeEventCreatureQuestRelations, itr->first, itr->second);
+                affectedCreatures.insert(itr->first);
+            }
+            else if (!HasCreatureQuestActiveEventExcept(itr->second, eventId))
+            {
+                eraseAll(_activeEventCreatureQuestRelations, itr->first, itr->second);
+                affectedCreatures.insert(itr->first);
+            }
+        }
+
+        for (QuestRelList::iterator itr = _gameEventGameObjectQuests[eventId].begin(); itr != _gameEventGameObjectQuests[eventId].end(); ++itr)
+        {
+            if (activate)
+            {
+                insertUnique(_activeEventGOQuestRelations, itr->first, itr->second);
+                affectedGOs.insert(itr->first);
+            }
+            else if (!HasGameObjectQuestActiveEventExcept(itr->second, eventId))
+            {
+                eraseAll(_activeEventGOQuestRelations, itr->first, itr->second);
+                affectedGOs.insert(itr->first);
             }
         }
     }
-    for (itr = _gameEventGameObjectQuests[eventId].begin(); itr != _gameEventGameObjectQuests[eventId].end(); ++itr)
-    {
-        QuestRelations* GameObjectQuestMap = sObjectMgr->GetGOQuestRelationMap();
-        if (activate)                                           // Add the pair(id, quest) to the multimap
-            GameObjectQuestMap->insert(QuestRelations::value_type(itr->first, itr->second));
-        else
-        {
-            if (!HasGameObjectQuestActiveEventExcept(itr->second, eventId))
-            {
-                // Remove the pair(id, quest) from the multimap
-                QuestRelations::iterator qitr = GameObjectQuestMap->find(itr->first);
-                if (qitr == GameObjectQuestMap->end())
-                    continue;
-                QuestRelations::iterator lastElement = GameObjectQuestMap->upper_bound(itr->first);
-                for (; qitr != lastElement; ++qitr)
-                {
-                    if (qitr->second == itr->second)
-                    {
-                        GameObjectQuestMap->erase(qitr);        // iterator is now no more valid
-                        break;                                  // but we can exit loop since the element is found
-                    }
-                }
-            }
-        }
-    }
+
+    for (uint32 creatureEntry : affectedCreatures)
+        RebuildMergedCreatureQuestRelations(creatureEntry);
+
+    for (uint32 goEntry : affectedGOs)
+        RebuildMergedGOQuestRelations(goEntry);
 }
 
 void GameEventMgr::UpdateWorldStates(uint16 eventId, bool Activate)
@@ -1785,6 +1836,393 @@ void GameEventMgr::UpdateWorldStates(uint16 eventId, bool Activate)
 
 GameEventMgr::GameEventMgr() : _isSystemInit(false)
 {
+}
+
+GameEventMgr::~GameEventMgr() = default;
+
+void GameEventMgr::GetActiveEventGridSpawns(uint16 mapId, uint8 spawnMode, uint32 gridId,
+    std::set<ObjectGuid::LowType>& outCreatures, std::set<ObjectGuid::LowType>& outGameObjects) const
+{
+    if (_activeEventSpawnsCount.load(std::memory_order_acquire) == 0)
+        return;
+
+    std::shared_lock<std::shared_mutex> lock(_overlayLock);
+    auto mapItr = _activeEventSpawns.find(MAKE_PAIR32(mapId, spawnMode));
+    if (mapItr == _activeEventSpawns.end())
+        return;
+
+    auto gridItr = mapItr->second.find(gridId);
+    if (gridItr == mapItr->second.end())
+        return;
+
+    outCreatures.insert(gridItr->second.Creatures.begin(), gridItr->second.Creatures.end());
+    outGameObjects.insert(gridItr->second.GameObjects.begin(), gridItr->second.GameObjects.end());
+}
+
+CreatureData const* GameEventMgr::GetActiveEventCreatureOverride(ObjectGuid::LowType spawnId) const
+{
+    if (_activeCreatureOverrideCount.load(std::memory_order_acquire) == 0)
+        return nullptr;
+
+    std::shared_lock<std::shared_mutex> lock(_overlayLock);
+    auto itr = _activeEventCreatureOverrides.find(spawnId);
+    return itr != _activeEventCreatureOverrides.end() ? itr->second.get() : nullptr;
+}
+
+VendorItemData const* GameEventMgr::GetActiveEventVendorItemList(uint32 entry) const
+{
+    if (_activeVendorItemCount.load(std::memory_order_acquire) == 0)
+        return nullptr;
+
+    std::shared_lock<std::shared_mutex> lock(_overlayLock);
+    auto itr = _activeEventVendorItems.find(entry);
+    return itr != _activeEventVendorItems.end() ? &itr->second->Data : nullptr;
+}
+
+bool GameEventMgr::TryGetMergedCreatureQuestRelationBounds(uint32 creatureEntry, EventQuestRelationBounds& outBounds) const
+{
+    if (_mergedCreatureQuestCount.load(std::memory_order_acquire) == 0)
+        return false;
+
+    std::shared_lock<std::shared_mutex> lock(_overlayLock);
+    auto itr = _mergedCreatureQuestRelationsByEntry.find(creatureEntry);
+    if (itr == _mergedCreatureQuestRelationsByEntry.end())
+        return false;
+
+    outBounds = itr->second->equal_range(creatureEntry);
+    return true;
+}
+
+bool GameEventMgr::TryGetMergedGOQuestRelationBounds(uint32 goEntry, EventQuestRelationBounds& outBounds) const
+{
+    if (_mergedGOQuestCount.load(std::memory_order_acquire) == 0)
+        return false;
+
+    std::shared_lock<std::shared_mutex> lock(_overlayLock);
+    auto itr = _mergedGOQuestRelationsByEntry.find(goEntry);
+    if (itr == _mergedGOQuestRelationsByEntry.end())
+        return false;
+
+    outBounds = itr->second->equal_range(goEntry);
+    return true;
+}
+
+void GameEventMgr::RebuildMergedCreatureQuestRelations(uint32 creatureEntry)
+{
+    std::vector<uint32> mergedQuests;
+    auto appendUnique = [&mergedQuests](uint32 questId)
+    {
+        if (std::find(mergedQuests.begin(), mergedQuests.end(), questId) == mergedQuests.end())
+            mergedQuests.push_back(questId);
+    };
+
+    bool filteredBase = false;
+    uint32 baseCount = 0;
+    QuestRelationBounds baseBounds = sObjectMgr->GetBaseCreatureQuestRelationBounds(creatureEntry);
+    for (auto itr = baseBounds.first; itr != baseBounds.second; ++itr)
+    {
+        ++baseCount;
+        if (sPoolMgr->IsPartOfAPool<Quest>(itr->second) && !sPoolMgr->IsPooledQuestActive(itr->second))
+        {
+            filteredBase = true;
+            continue;
+        }
+
+        appendUnique(itr->second);
+    }
+
+    std::vector<uint32> pooledQuests;
+    sPoolMgr->CopyActiveCreatureQuestRelations(creatureEntry, pooledQuests);
+    bool hasDynamic = !pooledQuests.empty();
+    for (uint32 questId : pooledQuests)
+        appendUnique(questId);
+
+    std::unique_lock<std::shared_mutex> lock(_overlayLock);
+    EventQuestRelationBounds eventBounds = _activeEventCreatureQuestRelations.equal_range(creatureEntry);
+    for (auto itr = eventBounds.first; itr != eventBounds.second; ++itr)
+    {
+        hasDynamic = true;
+        appendUnique(itr->second);
+    }
+
+    auto existing = _mergedCreatureQuestRelationsByEntry.find(creatureEntry);
+    if (!filteredBase && !hasDynamic && mergedQuests.size() == baseCount)
+    {
+        if (existing != _mergedCreatureQuestRelationsByEntry.end())
+        {
+            _retiredQuestRelations.push_back(std::move(existing->second));
+            _mergedCreatureQuestRelationsByEntry.erase(existing);
+            _mergedCreatureQuestCount.store(static_cast<uint32>(_mergedCreatureQuestRelationsByEntry.size()), std::memory_order_release);
+        }
+
+        return;
+    }
+
+    std::unique_ptr<EventQuestRelations> nextMap = std::make_unique<EventQuestRelations>();
+    for (uint32 questId : mergedQuests)
+        nextMap->emplace(creatureEntry, questId);
+
+    if (existing != _mergedCreatureQuestRelationsByEntry.end())
+        _retiredQuestRelations.push_back(std::move(existing->second));
+
+    _mergedCreatureQuestRelationsByEntry[creatureEntry] = std::move(nextMap);
+    _mergedCreatureQuestCount.store(static_cast<uint32>(_mergedCreatureQuestRelationsByEntry.size()), std::memory_order_release);
+}
+
+void GameEventMgr::RebuildMergedGOQuestRelations(uint32 goEntry)
+{
+    std::vector<uint32> mergedQuests;
+    auto appendUnique = [&mergedQuests](uint32 questId)
+    {
+        if (std::find(mergedQuests.begin(), mergedQuests.end(), questId) == mergedQuests.end())
+            mergedQuests.push_back(questId);
+    };
+
+    bool filteredBase = false;
+    uint32 baseCount = 0;
+    QuestRelationBounds baseBounds = sObjectMgr->GetBaseGOQuestRelationBounds(goEntry);
+    for (auto itr = baseBounds.first; itr != baseBounds.second; ++itr)
+    {
+        ++baseCount;
+        if (sPoolMgr->IsPartOfAPool<Quest>(itr->second) && !sPoolMgr->IsPooledQuestActive(itr->second))
+        {
+            filteredBase = true;
+            continue;
+        }
+
+        appendUnique(itr->second);
+    }
+
+    std::vector<uint32> pooledQuests;
+    sPoolMgr->CopyActiveGOQuestRelations(goEntry, pooledQuests);
+    bool hasDynamic = !pooledQuests.empty();
+    for (uint32 questId : pooledQuests)
+        appendUnique(questId);
+
+    std::unique_lock<std::shared_mutex> lock(_overlayLock);
+    EventQuestRelationBounds eventBounds = _activeEventGOQuestRelations.equal_range(goEntry);
+    for (auto itr = eventBounds.first; itr != eventBounds.second; ++itr)
+    {
+        hasDynamic = true;
+        appendUnique(itr->second);
+    }
+
+    auto existing = _mergedGOQuestRelationsByEntry.find(goEntry);
+    if (!filteredBase && !hasDynamic && mergedQuests.size() == baseCount)
+    {
+        if (existing != _mergedGOQuestRelationsByEntry.end())
+        {
+            _retiredQuestRelations.push_back(std::move(existing->second));
+            _mergedGOQuestRelationsByEntry.erase(existing);
+            _mergedGOQuestCount.store(static_cast<uint32>(_mergedGOQuestRelationsByEntry.size()), std::memory_order_release);
+        }
+
+        return;
+    }
+
+    std::unique_ptr<EventQuestRelations> nextMap = std::make_unique<EventQuestRelations>();
+    for (uint32 questId : mergedQuests)
+        nextMap->emplace(goEntry, questId);
+
+    if (existing != _mergedGOQuestRelationsByEntry.end())
+        _retiredQuestRelations.push_back(std::move(existing->second));
+
+    _mergedGOQuestRelationsByEntry[goEntry] = std::move(nextMap);
+    _mergedGOQuestCount.store(static_cast<uint32>(_mergedGOQuestRelationsByEntry.size()), std::memory_order_release);
+}
+
+void GameEventMgr::RebuildAllMergedQuestRelations()
+{
+    std::unordered_set<uint32> creatureEntries;
+    std::unordered_set<uint32> goEntries;
+
+    {
+        std::shared_lock<std::shared_mutex> lock(_overlayLock);
+        for (auto const& pair : _mergedCreatureQuestRelationsByEntry)
+            creatureEntries.insert(pair.first);
+
+        for (auto const& pair : _activeEventCreatureQuestRelations)
+            creatureEntries.insert(pair.first);
+
+        for (auto const& pair : _mergedGOQuestRelationsByEntry)
+            goEntries.insert(pair.first);
+
+        for (auto const& pair : _activeEventGOQuestRelations)
+            goEntries.insert(pair.first);
+    }
+
+    sPoolMgr->CopyActiveQuestRelationEntries(creatureEntries, goEntries);
+
+    for (uint32 entry : creatureEntries)
+        RebuildMergedCreatureQuestRelations(entry);
+
+    for (uint32 entry : goEntries)
+        RebuildMergedGOQuestRelations(entry);
+}
+
+void GameEventMgr::SweepRetiredOverlays()
+{
+    std::unique_lock<std::shared_mutex> lock(_overlayLock);
+    // Vendor lists and quest relation bounds are only held transiently within a tick/call.
+    // _retiredCreatureOverrides stay alive until shutdown because live Creature::m_creatureData may reference them.
+    _retiredVendorHolders.clear();
+    _retiredQuestRelations.clear();
+}
+
+void GameEventMgr::AddEventCreatureToGrid(ObjectGuid::LowType guid, CreatureData const* data)
+{
+    std::unique_lock<std::shared_mutex> lock(_overlayLock);
+    uint8 mask = data->spawnMask;
+    for (uint8 i = 0; mask != 0; ++i, mask >>= 1)
+    {
+        if (mask & 1)
+        {
+            GridCoord gridCoord = Acore::ComputeGridCoord(data->posX, data->posY);
+            if (_activeEventSpawns[MAKE_PAIR32(data->mapid, i)][gridCoord.GetId()].Creatures.insert(guid).second)
+                _activeEventSpawnsCount.fetch_add(1, std::memory_order_release);
+        }
+    }
+}
+
+void GameEventMgr::RemoveEventCreatureFromGrid(ObjectGuid::LowType guid, CreatureData const* data)
+{
+    std::unique_lock<std::shared_mutex> lock(_overlayLock);
+    uint8 mask = data->spawnMask;
+    for (uint8 i = 0; mask != 0; ++i, mask >>= 1)
+    {
+        if (mask & 1)
+        {
+            auto mapItr = _activeEventSpawns.find(MAKE_PAIR32(data->mapid, i));
+            if (mapItr == _activeEventSpawns.end())
+                continue;
+
+            GridCoord gridCoord = Acore::ComputeGridCoord(data->posX, data->posY);
+            auto gridItr = mapItr->second.find(gridCoord.GetId());
+            if (gridItr == mapItr->second.end())
+                continue;
+
+            if (gridItr->second.Creatures.erase(guid) > 0)
+                _activeEventSpawnsCount.fetch_sub(1, std::memory_order_release);
+        }
+    }
+}
+
+void GameEventMgr::AddEventGameobjectToGrid(ObjectGuid::LowType guid, GameObjectData const* data)
+{
+    std::unique_lock<std::shared_mutex> lock(_overlayLock);
+    uint8 mask = data->spawnMask;
+    for (uint8 i = 0; mask != 0; ++i, mask >>= 1)
+    {
+        if (mask & 1)
+        {
+            GridCoord gridCoord = Acore::ComputeGridCoord(data->posX, data->posY);
+            if (_activeEventSpawns[MAKE_PAIR32(data->mapid, i)][gridCoord.GetId()].GameObjects.insert(guid).second)
+                _activeEventSpawnsCount.fetch_add(1, std::memory_order_release);
+        }
+    }
+}
+
+void GameEventMgr::RemoveEventGameobjectFromGrid(ObjectGuid::LowType guid, GameObjectData const* data)
+{
+    std::unique_lock<std::shared_mutex> lock(_overlayLock);
+    uint8 mask = data->spawnMask;
+    for (uint8 i = 0; mask != 0; ++i, mask >>= 1)
+    {
+        if (mask & 1)
+        {
+            auto mapItr = _activeEventSpawns.find(MAKE_PAIR32(data->mapid, i));
+            if (mapItr == _activeEventSpawns.end())
+                continue;
+
+            GridCoord gridCoord = Acore::ComputeGridCoord(data->posX, data->posY);
+            auto gridItr = mapItr->second.find(gridCoord.GetId());
+            if (gridItr == mapItr->second.end())
+                continue;
+
+            if (gridItr->second.GameObjects.erase(guid) > 0)
+                _activeEventSpawnsCount.fetch_sub(1, std::memory_order_release);
+        }
+    }
+}
+
+void GameEventMgr::AddEventVendorItem(NPCVendorEntry const& entry, bool rebuild)
+{
+    {
+        std::unique_lock<std::shared_mutex> lock(_overlayLock);
+        _activeEventVendorEntries[entry.Entry].push_back(entry);
+    }
+
+    if (rebuild)
+        RebuildEventVendorItemsForEntry(entry.Entry);
+}
+
+void GameEventMgr::RemoveEventVendorItem(uint32 creatureEntry, uint32 itemId, bool rebuild)
+{
+    {
+        std::unique_lock<std::shared_mutex> lock(_overlayLock);
+        auto itr = _activeEventVendorEntries.find(creatureEntry);
+        if (itr == _activeEventVendorEntries.end())
+            return;
+
+        auto& list = itr->second;
+        for (auto itemItr = list.begin(); itemItr != list.end(); ++itemItr)
+        {
+            if (itemItr->Item == itemId)
+            {
+                list.erase(itemItr);
+                break;
+            }
+        }
+
+        if (list.empty())
+            _activeEventVendorEntries.erase(itr);
+    }
+
+    if (rebuild)
+        RebuildEventVendorItemsForEntry(creatureEntry);
+}
+
+void GameEventMgr::RebuildEventVendorItemsForEntry(uint32 creatureEntry)
+{
+    std::vector<NPCVendorEntry> activeEntries;
+    {
+        std::shared_lock<std::shared_mutex> lock(_overlayLock);
+        auto itr = _activeEventVendorEntries.find(creatureEntry);
+        if (itr != _activeEventVendorEntries.end())
+            activeEntries = itr->second;
+    }
+
+    if (activeEntries.empty())
+    {
+        std::unique_lock<std::shared_mutex> lock(_overlayLock);
+        auto existing = _activeEventVendorItems.find(creatureEntry);
+        if (existing != _activeEventVendorItems.end())
+        {
+            _retiredVendorHolders.push_back(std::move(existing->second));
+            _activeEventVendorItems.erase(existing);
+            _activeVendorItemCount.store(static_cast<uint32>(_activeEventVendorItems.size()), std::memory_order_release);
+        }
+
+        return;
+    }
+
+    std::unique_ptr<EventVendorDataHolder> holder = std::make_unique<EventVendorDataHolder>();
+    if (VendorItemData const* baseList = sObjectMgr->GetBaseNpcVendorItemList(creatureEntry))
+    {
+        for (VendorItem const* item : baseList->m_items)
+            holder->Data.AddItem(item->item, static_cast<int32>(item->maxcount), item->incrtime, item->ExtendedCost);
+    }
+
+    for (NPCVendorEntry const& entry : activeEntries)
+        holder->Data.AddItem(entry.Item, entry.MaxCount, entry.Incrtime, entry.ExtendedCost);
+
+    std::unique_lock<std::shared_mutex> lock(_overlayLock);
+    auto existing = _activeEventVendorItems.find(creatureEntry);
+    if (existing != _activeEventVendorItems.end())
+        _retiredVendorHolders.push_back(std::move(existing->second));
+
+    _activeEventVendorItems[creatureEntry] = std::move(holder);
+    _activeVendorItemCount.store(static_cast<uint32>(_activeEventVendorItems.size()), std::memory_order_release);
 }
 
 void GameEventMgr::HandleQuestComplete(uint32 quest_id)

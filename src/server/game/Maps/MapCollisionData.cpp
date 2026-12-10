@@ -15,18 +15,18 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "MapCollisionData.h"
 #include "DBCStores.h"
 #include "DetourNavMeshQuery.h"
 #include "DisableMgr.h"
-#include "MapCollisionData.h"
 #include "MapTree.h"
 #include "ModelInstance.h"
 #include "VMapFactory.h"
 #include "VMapMgr2.h"
 #include "World.h"
 #include "WorldModel.h"
-
 #include <G3D/Vector3.h>
+#include <mutex>
 
 MapCollisionData::MapCollisionData(Map const& map, Map const* parentMap) :
     _map(map), _staticVMapData(map.GetId())
@@ -36,6 +36,7 @@ MapCollisionData::MapCollisionData(Map const& map, Map const* parentMap) :
         // If we have a parent map, point our static tree and mmap nav mesh to the parent maps
         _staticVMapData._staticTree = parentMap->GetMapCollisionData().GetStaticTreeSharedPtr();
         _mmapData._navMesh = parentMap->GetMapCollisionData().GetMMapNavMeshSharedPtr();
+        _navMeshLock = parentMap->GetMapCollisionData().GetMMapNavMeshLock();
     }
     else
     {
@@ -46,12 +47,27 @@ MapCollisionData::MapCollisionData(Map const& map, Map const* parentMap) :
             _staticVMapData._staticTree = newTree;
 
         _mmapData._navMesh = MMAP::MMapMgr::LoadNavMesh(map.GetId());
+        _navMeshLock = std::make_shared<std::shared_mutex>();
     }
+}
+
+void MapCollisionData::Seal()
+{
+    std::unique_lock<std::shared_mutex> lock;
+    if (_navMeshLock)
+        lock = std::unique_lock<std::shared_mutex>(*_navMeshLock);
+
+    _sealed.store(true, std::memory_order_release);
+    if (_staticVMapData._staticTree)
+        _staticVMapData._staticTree->Seal();
 }
 
 int MapCollisionData::LoadVMapTile(uint32 tileX, uint32 tileY)
 {
     if (!VMAP::VMapFactory::createOrGetVMapMgr()->isMapLoadingEnabled() || !_staticVMapData._staticTree)
+        return VMAP::VMAP_LOAD_RESULT_IGNORED;
+
+    if (_staticVMapData._staticTree->IsSealed())
         return VMAP::VMAP_LOAD_RESULT_IGNORED;
 
     if (!_staticVMapData._staticTree->LoadMapTile(tileX, tileY))
@@ -62,7 +78,17 @@ int MapCollisionData::LoadVMapTile(uint32 tileX, uint32 tileY)
 
 int MapCollisionData::LoadMMapTile(uint32 tileX, uint32 tileY)
 {
+    if (_sealed.load(std::memory_order_acquire))
+        return MMAP::MMAP_LOAD_RESULT_IGNORED;
+
     if (!DisableMgr::IsPathfindingEnabled(&_map) || !_mmapData._navMesh)
+        return MMAP::MMAP_LOAD_RESULT_IGNORED;
+
+    std::unique_lock<std::shared_mutex> lock;
+    if (_navMeshLock)
+        lock = std::unique_lock<std::shared_mutex>(*_navMeshLock);
+
+    if (_sealed.load(std::memory_order_acquire))
         return MMAP::MMAP_LOAD_RESULT_IGNORED;
 
     return MMAP::MMapMgr::LoadTile(_mmapData._navMesh.get(), _map.GetId(), tileX, tileY);

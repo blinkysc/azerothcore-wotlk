@@ -17,6 +17,7 @@
 
 #include "PoolMgr.h"
 #include "Containers.h"
+#include "GameEventMgr.h"
 #include "Log.h"
 #include "MapMgr.h"
 #include "ObjectMgr.h"
@@ -244,43 +245,50 @@ void PoolGroup<Pool>::Despawn1Object(SpawnedPoolData& spawns, uint32 child_pool_
 template<>
 void PoolGroup<Quest>::Despawn1Object(SpawnedPoolData& /*spawns*/, uint32 quest_id)
 {
-    // Creatures
-    QuestRelations* questMap = sObjectMgr->GetCreatureQuestRelationMap();
-    PooledQuestRelationBoundsNC qr = sPoolMgr->mQuestCreatureRelation.equal_range(quest_id);
-    for (PooledQuestRelation::iterator itr = qr.first; itr != qr.second; ++itr)
+    if (!sObjectMgr->IsSealed())
     {
-        QuestRelations::iterator qitr = questMap->find(itr->second);
-        if (qitr == questMap->end())
-            continue;
-        QuestRelations::iterator lastElement = questMap->upper_bound(itr->second);
-        for (; qitr != lastElement; ++qitr)
+        // Creatures
+        QuestRelations* questMap = sObjectMgr->GetCreatureQuestRelationMap();
+        PooledQuestRelationBoundsNC qr = sPoolMgr->mQuestCreatureRelation.equal_range(quest_id);
+        for (PooledQuestRelation::iterator itr = qr.first; itr != qr.second; ++itr)
         {
-            if (qitr->first == itr->second && qitr->second == itr->first)
+            QuestRelations::iterator qitr = questMap->find(itr->second);
+            if (qitr == questMap->end())
+                continue;
+
+            QuestRelations::iterator lastElement = questMap->upper_bound(itr->second);
+            for (; qitr != lastElement; ++qitr)
             {
-                questMap->erase(qitr);                  // iterator is now no more valid
-                break;                                  // but we can exit loop since the element is found
+                if (qitr->first == itr->second && qitr->second == itr->first)
+                {
+                    questMap->erase(qitr);                  // iterator is now no more valid
+                    break;                                  // but we can exit loop since the element is found
+                }
+            }
+        }
+
+        // Gameobjects
+        questMap = sObjectMgr->GetGOQuestRelationMap();
+        qr = sPoolMgr->mQuestGORelation.equal_range(quest_id);
+        for (PooledQuestRelation::iterator itr = qr.first; itr != qr.second; ++itr)
+        {
+            QuestRelations::iterator qitr = questMap->find(itr->second);
+            if (qitr == questMap->end())
+                continue;
+
+            QuestRelations::iterator lastElement = questMap->upper_bound(itr->second);
+            for (; qitr != lastElement; ++qitr)
+            {
+                if (qitr->first == itr->second && qitr->second == itr->first)
+                {
+                    questMap->erase(qitr);                  // iterator is now no more valid
+                    break;                                  // but we can exit loop since the element is found
+                }
             }
         }
     }
 
-    // Gameobjects
-    questMap = sObjectMgr->GetGOQuestRelationMap();
-    qr = sPoolMgr->mQuestGORelation.equal_range(quest_id);
-    for (PooledQuestRelation::iterator itr = qr.first; itr != qr.second; ++itr)
-    {
-        QuestRelations::iterator qitr = questMap->find(itr->second);
-        if (qitr == questMap->end())
-            continue;
-        QuestRelations::iterator lastElement = questMap->upper_bound(itr->second);
-        for (; qitr != lastElement; ++qitr)
-        {
-            if (qitr->first == itr->second && qitr->second == itr->first)
-            {
-                questMap->erase(qitr);                  // iterator is now no more valid
-                break;                                  // but we can exit loop since the element is found
-            }
-        }
-    }
+    sPoolMgr->UnregisterActivePooledQuest(quest_id);
 }
 
 // Method for a pool only to remove any found record causing a circular dependency loop
@@ -459,6 +467,11 @@ void PoolGroup<Pool>::Spawn1Object(SpawnedPoolData& spawns, PoolObject* obj)
 template<>
 void PoolGroup<Quest>::Spawn1Object(SpawnedPoolData& /*spawns*/, PoolObject* obj)
 {
+    sPoolMgr->RegisterActivePooledQuest(obj->guid);
+
+    if (sObjectMgr->IsSealed())
+        return;
+
     // Creatures
     QuestRelations* questMap = sObjectMgr->GetCreatureQuestRelationMap();
     PooledQuestRelationBoundsNC qr = sPoolMgr->mQuestCreatureRelation.equal_range(obj->guid);
@@ -582,7 +595,12 @@ void PoolMgr::Initialize()
     mGameobjectSearchMap.clear();
     mCreatureSearchMap.clear();
     mAutoSpawnPoolsPerMap.clear();
+
+    std::unique_lock<std::shared_mutex> lock(_overlayLock);
     mActiveEventPools.clear();
+    _activePooledQuests.clear();
+    _activeCreatureQuestRelations.clear();
+    _activeGOQuestRelations.clear();
 }
 
 void PoolMgr::LoadFromDB()
@@ -1125,6 +1143,149 @@ void PoolMgr::ReSpawnPoolQuests()
     }
 }
 
+bool PoolMgr::IsPooledQuestActive(uint32 questId) const
+{
+    std::shared_lock<std::shared_mutex> lock(_overlayLock);
+    return _activePooledQuests.contains(questId);
+}
+
+void PoolMgr::CopyActiveCreatureQuestRelations(uint32 creatureEntry, std::vector<uint32>& outQuests) const
+{
+    std::shared_lock<std::shared_mutex> lock(_overlayLock);
+    auto range = _activeCreatureQuestRelations.equal_range(creatureEntry);
+    for (auto itr = range.first; itr != range.second; ++itr)
+        outQuests.push_back(itr->second);
+}
+
+void PoolMgr::CopyActiveGOQuestRelations(uint32 goEntry, std::vector<uint32>& outQuests) const
+{
+    std::shared_lock<std::shared_mutex> lock(_overlayLock);
+    auto range = _activeGOQuestRelations.equal_range(goEntry);
+    for (auto itr = range.first; itr != range.second; ++itr)
+        outQuests.push_back(itr->second);
+}
+
+void PoolMgr::CopyActiveQuestRelationEntries(std::unordered_set<uint32>& outCreatureEntries,
+    std::unordered_set<uint32>& outGOEntries) const
+{
+    std::shared_lock<std::shared_mutex> lock(_overlayLock);
+    for (auto const& pair : _activeCreatureQuestRelations)
+        outCreatureEntries.insert(pair.first);
+
+    for (auto const& pair : _activeGOQuestRelations)
+        outGOEntries.insert(pair.first);
+}
+
+void PoolMgr::RegisterActivePooledQuest(uint32 questId)
+{
+    std::vector<uint32> affectedCreatures;
+    std::vector<uint32> affectedGOs;
+
+    {
+        std::unique_lock<std::shared_mutex> lock(_overlayLock);
+        _activePooledQuests.insert(questId);
+
+        auto insertUnique = [](PooledQuestRelation& target, uint32 entry, uint32 quest)
+        {
+            auto range = target.equal_range(entry);
+            for (auto it = range.first; it != range.second; ++it)
+            {
+                if (it->second == quest)
+                    return;
+            }
+
+            target.emplace(entry, quest);
+        };
+
+        PooledQuestRelationBounds creBounds = mQuestCreatureRelation.equal_range(questId);
+        for (auto itr = creBounds.first; itr != creBounds.second; ++itr)
+        {
+            insertUnique(_activeCreatureQuestRelations, itr->second, itr->first);
+            affectedCreatures.push_back(itr->second);
+        }
+
+        PooledQuestRelationBounds goBounds = mQuestGORelation.equal_range(questId);
+        for (auto itr = goBounds.first; itr != goBounds.second; ++itr)
+        {
+            insertUnique(_activeGOQuestRelations, itr->second, itr->first);
+            affectedGOs.push_back(itr->second);
+        }
+    }
+
+    for (uint32 creatureEntry : affectedCreatures)
+        sGameEventMgr->RebuildMergedCreatureQuestRelations(creatureEntry);
+
+    for (uint32 goEntry : affectedGOs)
+        sGameEventMgr->RebuildMergedGOQuestRelations(goEntry);
+}
+
+void PoolMgr::UnregisterActivePooledQuest(uint32 questId)
+{
+    std::vector<uint32> affectedCreatures;
+    std::vector<uint32> affectedGOs;
+
+    {
+        std::unique_lock<std::shared_mutex> lock(_overlayLock);
+        _activePooledQuests.erase(questId);
+
+        auto eraseOne = [](PooledQuestRelation& target, uint32 entry, uint32 quest)
+        {
+            auto range = target.equal_range(entry);
+            for (auto it = range.first; it != range.second; ++it)
+            {
+                if (it->second == quest)
+                {
+                    target.erase(it);
+                    return;
+                }
+            }
+        };
+
+        PooledQuestRelationBounds creBounds = mQuestCreatureRelation.equal_range(questId);
+        for (auto itr = creBounds.first; itr != creBounds.second; ++itr)
+        {
+            eraseOne(_activeCreatureQuestRelations, itr->second, itr->first);
+            affectedCreatures.push_back(itr->second);
+        }
+
+        PooledQuestRelationBounds goBounds = mQuestGORelation.equal_range(questId);
+        for (auto itr = goBounds.first; itr != goBounds.second; ++itr)
+        {
+            eraseOne(_activeGOQuestRelations, itr->second, itr->first);
+            affectedGOs.push_back(itr->second);
+        }
+    }
+
+    for (uint32 creatureEntry : affectedCreatures)
+        sGameEventMgr->RebuildMergedCreatureQuestRelations(creatureEntry);
+
+    for (uint32 goEntry : affectedGOs)
+        sGameEventMgr->RebuildMergedGOQuestRelations(goEntry);
+}
+
+void PoolMgr::RebuildAllActivePooledQuestRelations()
+{
+    SpawnedPoolObjects spawned = mQuestSpawnedData.GetSpawnedQuests();
+
+    std::unique_lock<std::shared_mutex> lock(_overlayLock);
+    _activePooledQuests.clear();
+    _activeCreatureQuestRelations.clear();
+    _activeGOQuestRelations.clear();
+
+    _activePooledQuests.insert(spawned.begin(), spawned.end());
+
+    for (uint32 questId : _activePooledQuests)
+    {
+        PooledQuestRelationBounds creBounds = mQuestCreatureRelation.equal_range(questId);
+        for (auto itr = creBounds.first; itr != creBounds.second; ++itr)
+            _activeCreatureQuestRelations.emplace(itr->second, itr->first);
+
+        PooledQuestRelationBounds goBounds = mQuestGORelation.equal_range(questId);
+        for (auto itr = goBounds.first; itr != goBounds.second; ++itr)
+            _activeGOQuestRelations.emplace(itr->second, itr->first);
+    }
+}
+
 // Call to spawn a pool, if cache if true the method will spawn only if cached entry is different
 // If it's same, the creature is respawned only (added back to map)
 template<>
@@ -1266,7 +1427,10 @@ void PoolMgr::SpawnEventPool(uint32 pool_id)
         return;
 
     // Remembered while the event runs so maps created later spawn it on creation
-    mActiveEventPools.insert(pool_id);
+    {
+        std::unique_lock<std::shared_mutex> lock(_overlayLock);
+        mActiveEventPools.insert(pool_id);
+    }
 
     sMapMgr->DoForAllMapsWithMapId(uint32(poolTemplate->MapId), [pool_id](Map* map)
     {
@@ -1276,7 +1440,10 @@ void PoolMgr::SpawnEventPool(uint32 pool_id)
 
 void PoolMgr::DespawnEventPool(uint32 pool_id)
 {
-    mActiveEventPools.erase(pool_id);
+    {
+        std::unique_lock<std::shared_mutex> lock(_overlayLock);
+        mActiveEventPools.erase(pool_id);
+    }
 
     PoolTemplateData const* poolTemplate = GetPoolTemplate(pool_id);
     if (!poolTemplate || poolTemplate->MapId == -1)
@@ -1302,7 +1469,13 @@ std::unique_ptr<SpawnedPoolData> PoolMgr::InitPoolsForMap(Map* map)
             SpawnPool(*spawnedPoolData, poolId);
     }
 
-    for (uint32 poolId : mActiveEventPools)
+    std::vector<uint32> activeEventPools;
+    {
+        std::shared_lock<std::shared_mutex> lock(_overlayLock);
+        activeEventPools.assign(mActiveEventPools.begin(), mActiveEventPools.end());
+    }
+
+    for (uint32 poolId : activeEventPools)
     {
         PoolTemplateData const* poolTemplate = GetPoolTemplate(poolId);
         if (poolTemplate && poolTemplate->MapId == int32(map->GetId()))

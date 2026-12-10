@@ -741,4 +741,24 @@ void WorldConfig::BuildConfigCache()
     // Achievement
     SetConfigValue<uint32>(CONFIG_ACHIEVEMENT_REALM_FIRST_KILL_WINDOW, "Achievement.RealmFirstKillWindow", 60);
     SetConfigValue<bool>(CONFIG_ACHIEVEMENT_REALM_FIRST_RACE_LIMIT_ONE_PER_CHARACTER, "Achievement.RealmFirstRaceLimitOnePerCharacter", true);
+
+    // Pathfinding budget and async worker pool
+    SetConfigValue<uint32>(CONFIG_PATHFINDING_TICK_BUDGET_US, "Pathfinding.TickBudgetUs", 3000);
+    SetConfigValue<uint32>(CONFIG_PATHFINDING_ASYNC_THREADS, "Pathfinding.AsyncThreads", 2,
+        ConfigValueCache::Reloadable::No, [](uint32 const& value) { return value <= 64; }, "<= 64");
+    SetConfigValue<uint32>(CONFIG_PATHFINDING_ASYNC_MAX_PENDING, "Pathfinding.AsyncMaxPending", 4096,
+        ConfigValueCache::Reloadable::Yes, [](uint32 const& value) { return value >= 1; }, ">= 1");
+
+    // ObjectMgr sealing (read-only mode after boot)
+    SetConfigValue<bool>(CONFIG_OBJECTMGR_SEAL_AFTER_BOOT, "ObjectMgr.SealAfterBoot", false, ConfigValueCache::Reloadable::No);
+
+    // Tick stage profiler
+    SetConfigValue<bool>(CONFIG_TICK_PROFILER_ENABLE, "TickProfiler.Enable", false);
+
+    // Zone tile scope
+    SetConfigValue<bool>(CONFIG_ZONE_SCOPE_ENABLED, "ZoneScope.Enabled", false, ConfigValueCache::Reloadable::No);
+    SetConfigValue<uint32>(CONFIG_ZONE_SCOPE_MAP_ID, "ZoneScope.MapId", 0, ConfigValueCache::Reloadable::No);
+    SetConfigValue<uint32>(CONFIG_ZONE_SCOPE_HALO_TILES, "ZoneScope.HaloTiles", 1,
+        ConfigValueCache::Reloadable::No, [](uint32 const& value) { return value < MAX_NUMBER_OF_GRIDS; }, "< MAX_NUMBER_OF_GRIDS");
+    SetConfigValue<std::string>(CONFIG_ZONE_SCOPE_ZONE_IDS, "ZoneScope.ZoneIds", "", ConfigValueCache::Reloadable::No);
 }

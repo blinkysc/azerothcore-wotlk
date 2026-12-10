@@ -19,19 +19,55 @@
 #define __CHATTEXT_BUILDER_H
 
 #include "Common.h"
+#include "Optional.h"
 #include "SharedDefines.h"
+#include "WorldPacket.h"
+#include <array>
+#include <cstddef>
 #include <string>
 
+struct BroadcastText;
 class WorldObject;
-class WorldPacket;
 
 namespace Acore
 {
+    template<class Builder>
+    class LocalizedPacketCache
+    {
+    public:
+        explicit LocalizedPacketCache(Builder const& builder) : _builder(builder) { }
+
+        WorldPacket const& GetPacket(LocaleConstant locale)
+        {
+            LocaleConstant const locIdx = static_cast<std::size_t>(locale) < TOTAL_LOCALES ? locale : DEFAULT_LOCALE;
+            Optional<WorldPacket>& cached = _cache[static_cast<std::size_t>(locIdx)];
+            if (!cached)
+            {
+                cached.emplace();
+                _builder(*cached, locIdx);
+            }
+
+            return *cached;
+        }
+
+        [[nodiscard]] bool HasCached(LocaleConstant locale) const
+        {
+            LocaleConstant const locIdx = static_cast<std::size_t>(locale) < TOTAL_LOCALES ? locale : DEFAULT_LOCALE;
+            return _cache[static_cast<std::size_t>(locIdx)].has_value();
+        }
+
+    private:
+        Builder const& _builder;
+        std::array<Optional<WorldPacket>, TOTAL_LOCALES> _cache;
+    };
+
     class BroadcastTextBuilder
     {
         public:
-            BroadcastTextBuilder(WorldObject const* obj, ChatMsg msgType, uint32 textId, uint8 gender, WorldObject const* target = nullptr, uint32 achievementId = 0)
-                : _source(obj), _msgType(msgType), _textId(textId), _gender(gender), _target(target), _achievementId(achievementId) { }
+            BroadcastTextBuilder(WorldObject const* obj, ChatMsg msgType, uint32 textId, uint8 gender,
+                WorldObject const* target = nullptr, uint32 achievementId = 0, BroadcastText const* broadcastText = nullptr)
+                : _source(obj), _msgType(msgType), _textId(textId), _gender(gender), _target(target),
+                  _achievementId(achievementId), _broadcastText(broadcastText) { }
 
             void operator()(WorldPacket& data, LocaleConstant locale) const;
             std::size_t operator()(WorldPacket* data, LocaleConstant locale) const;
@@ -43,6 +79,7 @@ namespace Acore
             uint8 _gender;
             WorldObject const* _target;
             uint32 _achievementId;
+            BroadcastText const* _broadcastText;
     };
 
     class CustomChatTextBuilder

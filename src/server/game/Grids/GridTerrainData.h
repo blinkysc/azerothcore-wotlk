@@ -19,9 +19,13 @@
 #define GRID_TERRAIN_DATA_H
 
 #include "Common.h"
-#include <fstream>
+#include "Optional.h"
 #include <G3D/Plane.h>
+#include <array>
+#include <fstream>
 #include <memory>
+#include <string>
+#include <vector>
 
 #define MAX_HEIGHT            100000.0f                     // can be use for find ground height at surface
 #define INVALID_HEIGHT       -100000.0f                     // for check, must be equal to VMAP_INVALID_HEIGHT, real value for unknown height is VMAP_INVALID_HEIGHT_VALUE
@@ -244,6 +248,7 @@ public:
     GridTerrainData();
     ~GridTerrainData() { };
     TerrainMapDataReadResult Load(std::string const& mapFileName);
+    static bool ReadAreaIdsFromMapFile(std::string const& filename, std::vector<uint16>& outAreaIds);
 
     uint16 getArea(float x, float y) const;
     inline float getHeight(float x, float y) const { return (this->*_gridGetHeight)(x, y); }

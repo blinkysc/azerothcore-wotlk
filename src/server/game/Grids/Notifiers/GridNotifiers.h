@@ -18,22 +18,23 @@
 #ifndef ACORE_GRIDNOTIFIERS_H
 #define ACORE_GRIDNOTIFIERS_H
 
+#include "ChatTextBuilder.h"
 #include "Corpse.h"
 #include "CreatureAI.h"
 #include "DynamicObject.h"
 #include "GameObject.h"
+#include "GridObjectLoader.h"
 #include "Group.h"
 #include "Object.h"
-#include "GridObjectLoader.h"
 #include "Optional.h"
 #include "Player.h"
+#include "RefCountedPacketBuf.h"
 #include "Spell.h"
+#include "SpellMgr.h"
 #include "Unit.h"
 #include "UpdateData.h"
 #include "WorldSession.h"
 #include <iostream>
-
-#include "SpellMgr.h"
 
 class Player;
 //class Map;
@@ -68,6 +69,9 @@ namespace Acore
         void Visit(PlayerMapType&);
         void Visit(CreatureMapType&);
         void Visit(DynamicObjectMapType&);
+        void VisitPlayer(Player* player);
+        void VisitCreature(Creature* creature);
+        void VisitDynamicObject(DynamicObject* dynObj);
     };
 
     struct PlayerRelocationNotifier : public VisibleNotifier
@@ -85,6 +89,7 @@ namespace Acore
         CreatureRelocationNotifier(Creature& c) : i_creature(c) {}
         template<class T> void Visit(GridRefMgr<T>&) {}
         void Visit(PlayerMapType&);
+        void VisitPlayer(Player* player);
     };
 
     struct AIRelocationNotifier
@@ -115,6 +120,7 @@ namespace Acore
         TeamId teamId;
         Player const* skipped_receiver;
         bool required3dDist;
+        mutable RefCountedPacketBufPtr i_sharedBuf;
 
         MessageDistDeliverer(WorldObject const* src, WorldPacket const* msg, float dist, TeamFilter teamFilter = TeamFilter::All, Player const* skipped = nullptr, bool req3dDist = false) :
             i_source(src),
@@ -158,7 +164,10 @@ namespace Acore
             if (!player->HaveAtClient(i_source))
                 return;
 
-            player->SendDirectMessage(i_message);
+            if (!i_sharedBuf)
+                i_sharedBuf = RefCountedPacketBuf::Create(*i_message);
+
+            player->SendDirectMessage(i_message, i_sharedBuf);
         }
     };
 
@@ -168,6 +177,7 @@ namespace Acore
         WorldPacket* i_message;
         uint32 i_phaseMask;
         float i_distSq;
+        mutable RefCountedPacketBufPtr i_sharedBuf;
         MessageDistDelivererToHostile(Unit* src, WorldPacket* msg, float dist)
             : i_source(src), i_message(msg), i_phaseMask(src->GetPhaseMask()), i_distSq(dist * dist)
         {
@@ -183,7 +193,10 @@ namespace Acore
             if (player == i_source || !player->HaveAtClient(i_source) || player->IsFriendlyTo(i_source))
                 return;
 
-            player->SendDirectMessage(i_message);
+            if (!i_sharedBuf)
+                i_sharedBuf = RefCountedPacketBuf::Create(*i_message);
+
+            player->SendDirectMessage(i_message, i_sharedBuf);
         }
     };
 
@@ -1774,18 +1787,26 @@ namespace Acore
     class LocalizedPacketDo
     {
     public:
-        explicit LocalizedPacketDo(Builder& builder) : i_builder(builder) {}
+        explicit LocalizedPacketDo(Builder& builder) : _adapter{ builder }, _cache(_adapter) {}
 
-        ~LocalizedPacketDo()
-        {
-            for (std::size_t i = 0; i < i_data_cache.size(); ++i)
-                delete i_data_cache[i];
-        }
+        LocalizedPacketDo(LocalizedPacketDo const&) = delete;
+        LocalizedPacketDo& operator=(LocalizedPacketDo const&) = delete;
+
         void operator()(Player* p);
 
     private:
-        Builder& i_builder;
-        std::vector<WorldPacket*> i_data_cache;         // 0 = default, i => i-1 locale index
+        struct BuilderAdapter
+        {
+            Builder& Ref;
+
+            void operator()(WorldPacket& data, LocaleConstant locale) const
+            {
+                Ref(data, locale);
+            }
+        };
+
+        BuilderAdapter _adapter;
+        LocalizedPacketCache<BuilderAdapter> _cache;
     };
 
     // Prepare using Builder localized packets with caching and send to player

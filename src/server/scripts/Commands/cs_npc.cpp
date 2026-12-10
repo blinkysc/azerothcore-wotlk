@@ -41,6 +41,15 @@ using namespace Acore::ChatCommands;
 using CreatureSpawnId = Variant<Hyperlink<creature>, ObjectGuid::LowType>;
 using CreatureEntry = Variant<Hyperlink<creature_entry>, uint32>;
 
+static bool RejectIfObjectMgrSealed(ChatHandler* handler)
+{
+    if (!sObjectMgr->IsSealed())
+        return false;
+
+    handler->SendErrorMessage("ObjectMgr is sealed (read-only mode); command disabled.");
+    return true;
+}
+
 struct NpcFlagText
 {
     uint32 flag;
@@ -216,6 +225,9 @@ public:
     //add spawn of creature
     static bool HandleNpcAddCommand(ChatHandler* handler, CreatureEntry id)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (!sObjectMgr->GetCreatureTemplate(id))
             return false;
 
@@ -274,6 +286,9 @@ public:
 
     static bool HandleNpcLoadCommand(ChatHandler* handler, CreatureSpawnId spawnId)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (!spawnId)
             return false;
 
@@ -326,6 +341,9 @@ public:
     //add item in vendorlist
     static bool HandleNpcAddVendorItemCommand(ChatHandler* handler, ItemTemplate const* item, Optional<uint32> mc, Optional<uint32> it, Optional<uint32> ec, Optional<bool> addMulti)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (!item)
         {
             handler->SendErrorMessage(LANG_COMMAND_NEEDITEMSEND);
@@ -360,6 +378,9 @@ public:
     //add move for creature
     static bool HandleNpcAddMoveCommand(ChatHandler* handler, CreatureSpawnId lowGuid)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         // attempt check creature existence by DB data
         CreatureData const* data = sObjectMgr->GetCreatureData(lowGuid);
         if (!data)
@@ -416,6 +437,9 @@ public:
     //change level of creature or pet
     static bool HandleNpcSetLevelCommand(ChatHandler* handler, uint8 lvl)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (lvl < 1 || lvl > sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL) + 3)
         {
             handler->SendErrorMessage(LANG_BAD_VALUE);
@@ -439,6 +463,9 @@ public:
 
     static bool HandleNpcDeleteCommand(ChatHandler* handler, Optional<ObjectGuid::LowType> lowGuid)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         Creature* creature;
         if (lowGuid.has_value())
             creature = handler->GetCreatureFromPlayerMapByDbGuid(*lowGuid);
@@ -464,6 +491,9 @@ public:
     //del item from vendor list
     static bool HandleNpcDeleteVendorItemCommand(ChatHandler* handler, ItemTemplate const* item, Optional<bool> addMulti)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         Creature* vendor = handler->getSelectedCreature();
         if (!vendor || !vendor->IsVendor())
         {
@@ -491,6 +521,9 @@ public:
     //set faction of creature
     static bool HandleNpcSetFactionIdCommand(ChatHandler* handler, uint32 factionId)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (!sFactionTemplateStore.LookupEntry(factionId))
         {
             handler->SendErrorMessage(LANG_WRONG_FACTION, factionId);
@@ -567,6 +600,9 @@ public:
     //set npcflag of creature
     static bool HandleNpcSetFlagCommand(ChatHandler* handler, uint32 npcFlags)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         Creature* creature = handler->getSelectedCreature();
 
         if (!creature)
@@ -646,7 +682,7 @@ public:
         }
 
         CreatureData const* cData = sObjectMgr->GetCreatureData(lowGuid);
-        if (!cData)
+        if (!cData && !sObjectMgr->IsSealed())
             cData = sObjectMgr->LoadCreatureDataFromDB(lowGuid);
         if (cData)
             return HandleNpcInfoCommandShowFromDB(handler, lowGuid, cData);
@@ -860,6 +896,9 @@ public:
     //move selected creature
     static bool HandleNpcMoveCommand(ChatHandler* handler, Optional<ObjectGuid::LowType> guid)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         Creature* creature;
         if (guid.has_value())
             creature = handler->GetCreatureFromPlayerMapByDbGuid(*guid);
@@ -944,6 +983,9 @@ public:
     //set model of creature
     static bool HandleNpcSetModelCommand(ChatHandler* handler, uint32 displayId)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         Creature* creature = handler->getSelectedCreature();
 
         if (!creature || creature->IsPet())
@@ -979,6 +1021,9 @@ public:
     */
     static bool HandleNpcSetMoveTypeCommand(ChatHandler* handler, Optional<CreatureSpawnId> lowGuid, Variant<EXACT_SEQUENCE("stay"), EXACT_SEQUENCE("random"), EXACT_SEQUENCE("way")> type, Optional<EXACT_SEQUENCE("nodel")> nodel)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         // 3 arguments:
         // GUID (optional - you can also select the creature)
         // stay|random|way (determines the kind of movement)
@@ -1079,6 +1124,9 @@ public:
     //change phasemask of creature or pet
     static bool HandleNpcSetPhaseCommand(ChatHandler* handler, uint32 phasemask)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (phasemask == 0)
         {
             handler->SendErrorMessage(LANG_BAD_VALUE);
@@ -1103,6 +1151,9 @@ public:
     //set spawn dist of creature
     static bool HandleNpcSetWanderDistanceCommand(ChatHandler* handler, float option)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (option < 0.0f)
         {
             handler->SendSysMessage(LANG_BAD_VALUE);
@@ -1147,6 +1198,9 @@ public:
     //spawn time handling
     static bool HandleNpcSetSpawnTimeCommand(ChatHandler* handler, std::string spawnTimeStr)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         if (spawnTimeStr.empty())
         {
             return false;
@@ -1371,6 +1425,9 @@ public:
 
     static bool HandleNpcAddFormationCommand(ChatHandler* handler, ObjectGuid::LowType leaderGUID)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         Creature* creature = handler->getSelectedCreature();
 
         if (!creature || !creature->GetSpawnId())
@@ -1415,6 +1472,9 @@ public:
 
     static bool HandleNpcSetLinkCommand(ChatHandler* handler, ObjectGuid::LowType linkguid)
     {
+        if (RejectIfObjectMgrSealed(handler))
+            return false;
+
         Creature* creature = handler->getSelectedCreature();
 
         if (!creature)

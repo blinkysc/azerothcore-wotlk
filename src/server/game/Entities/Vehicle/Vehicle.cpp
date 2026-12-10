@@ -19,6 +19,7 @@
 #include "AreaDefines.h"
 #include "BattlefieldWG.h"
 #include "Log.h"
+#include "Map.h"
 #include "MoveSplineInit.h"
 #include "ObjectMgr.h"
 #include "Opcodes.h"
@@ -550,6 +551,10 @@ bool Vehicle::AddPassenger(Unit* unit, int8 seatId, bool createdSeated)
         for (auto const& [guid, threatRef] : unit->GetThreatMgr().GetThreatenedByMeList())
             threatRef->GetOwner()->GetThreatMgr().AddThreat(_me, 0.0f, nullptr, true, true);
 
+        if (unit->IsInWorld())
+            if (Map* map = unit->FindMap())
+                map->RefreshSpatialEntityFlags(unit);
+
         if (_me->IsCreature())
         {
             if (_me->ToCreature()->IsAIEnabled)
@@ -611,6 +616,10 @@ void Vehicle::RemovePassenger(Unit* unit)
         else
             unit->m_movementInfo.transport = _me->m_movementInfo.transport;
     }
+
+    if (unit->IsInWorld())
+        if (Map* map = unit->FindMap())
+            map->RefreshSpatialEntityFlags(unit);
 
     // only for flyable vehicles
     if (canFly && !_me->GetInstanceId() && unit->IsPlayer() && !(unit->ToPlayer()->GetDelayedOperations() & DELAYED_VEHICLE_TELEPORT) && _me->GetEntry() != 30275 /*NPC_WILD_WYRM*/)

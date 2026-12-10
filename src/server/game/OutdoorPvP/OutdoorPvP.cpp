@@ -24,8 +24,108 @@
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "OutdoorPvPMgr.h"
-#include "WorldPacket.h"
+#include "Transport.h"
 #include "World.h"
+#include "WorldPacket.h"
+#include <atomic>
+#include <shared_mutex>
+#include <unordered_set>
+
+namespace
+{
+struct DynamicOutdoorPvPGridCell
+{
+    std::set<ObjectGuid::LowType> Creatures;
+    std::set<ObjectGuid::LowType> GameObjects;
+};
+
+struct DynamicOutdoorPvPSpawnRegistry
+{
+    std::shared_mutex Lock;
+    std::atomic<uint32> ActiveCount{ 0 };
+    std::atomic<uint32> SuppressedCount{ 0 };
+    std::unordered_map<ObjectGuid::LowType, CreatureData const*> Creatures;
+    std::unordered_map<ObjectGuid::LowType, GameObjectData const*> GameObjects;
+    std::unordered_map<uint32, std::unordered_map<uint32, DynamicOutdoorPvPGridCell>> GridSpawns;
+    std::unordered_set<ObjectGuid::LowType> SuppressedCreatures;
+    std::vector<std::unique_ptr<CreatureData>> DeferredRetiredCreatures;
+    std::vector<std::unique_ptr<GameObjectData>> DeferredRetiredGameObjects;
+};
+
+DynamicOutdoorPvPSpawnRegistry& GetDynamicSpawnRegistry()
+{
+    static DynamicOutdoorPvPSpawnRegistry registry;
+    return registry;
+}
+
+void RegisterDynamicCreatureGridLocked(DynamicOutdoorPvPSpawnRegistry& registry, ObjectGuid::LowType spawnId, CreatureData const* data)
+{
+    uint8 mask = data->spawnMask;
+    for (uint8 i = 0; mask != 0; ++i, mask >>= 1)
+    {
+        if (mask & 1)
+        {
+            GridCoord gridCoord = Acore::ComputeGridCoord(data->posX, data->posY);
+            registry.GridSpawns[MAKE_PAIR32(data->mapid, i)][gridCoord.GetId()].Creatures.insert(spawnId);
+        }
+    }
+}
+
+void UnregisterDynamicCreatureGridLocked(DynamicOutdoorPvPSpawnRegistry& registry, ObjectGuid::LowType spawnId, CreatureData const* data)
+{
+    uint8 mask = data->spawnMask;
+    for (uint8 i = 0; mask != 0; ++i, mask >>= 1)
+    {
+        if (mask & 1)
+        {
+            auto mapItr = registry.GridSpawns.find(MAKE_PAIR32(data->mapid, i));
+            if (mapItr == registry.GridSpawns.end())
+                continue;
+
+            GridCoord gridCoord = Acore::ComputeGridCoord(data->posX, data->posY);
+            auto gridItr = mapItr->second.find(gridCoord.GetId());
+            if (gridItr == mapItr->second.end())
+                continue;
+
+            gridItr->second.Creatures.erase(spawnId);
+        }
+    }
+}
+
+void RegisterDynamicGameObjectGridLocked(DynamicOutdoorPvPSpawnRegistry& registry, ObjectGuid::LowType spawnId, GameObjectData const* data)
+{
+    uint8 mask = data->spawnMask;
+    for (uint8 i = 0; mask != 0; ++i, mask >>= 1)
+    {
+        if (mask & 1)
+        {
+            GridCoord gridCoord = Acore::ComputeGridCoord(data->posX, data->posY);
+            registry.GridSpawns[MAKE_PAIR32(data->mapid, i)][gridCoord.GetId()].GameObjects.insert(spawnId);
+        }
+    }
+}
+
+void UnregisterDynamicGameObjectGridLocked(DynamicOutdoorPvPSpawnRegistry& registry, ObjectGuid::LowType spawnId, GameObjectData const* data)
+{
+    uint8 mask = data->spawnMask;
+    for (uint8 i = 0; mask != 0; ++i, mask >>= 1)
+    {
+        if (mask & 1)
+        {
+            auto mapItr = registry.GridSpawns.find(MAKE_PAIR32(data->mapid, i));
+            if (mapItr == registry.GridSpawns.end())
+                continue;
+
+            GridCoord gridCoord = Acore::ComputeGridCoord(data->posX, data->posY);
+            auto gridItr = mapItr->second.find(gridCoord.GetId());
+            if (gridItr == mapItr->second.end())
+                continue;
+
+            gridItr->second.GameObjects.erase(spawnId);
+        }
+    }
+}
+} // namespace
 
 OPvPCapturePoint::OPvPCapturePoint(OutdoorPvP* pvp) :
     _pvp(pvp)
@@ -105,7 +205,7 @@ void OPvPCapturePoint::AddCre(uint32 type, ObjectGuid::LowType guid, uint32 entr
 
 bool OPvPCapturePoint::AddObject(uint32 type, uint32 entry, uint32 map, float x, float y, float z, float o, float rotation0, float rotation1, float rotation2, float rotation3)
 {
-    if (ObjectGuid::LowType guid = sObjectMgr->AddGOData(entry, map, x, y, z, o, 0, rotation0, rotation1, rotation2, rotation3))
+    if (ObjectGuid::LowType guid = _pvp->AddDynamicGameObjectData(entry, map, x, y, z, o, 0, rotation0, rotation1, rotation2, rotation3))
     {
         AddGO(type, guid, entry);
         return true;
@@ -116,7 +216,7 @@ bool OPvPCapturePoint::AddObject(uint32 type, uint32 entry, uint32 map, float x,
 
 bool OPvPCapturePoint::AddCreature(uint32 type, uint32 entry, uint32 map, float x, float y, float z, float o, uint32 spawntimeDelay)
 {
-    if (ObjectGuid::LowType guid = sObjectMgr->AddCreData(entry, map, x, y, z, o, spawntimeDelay))
+    if (ObjectGuid::LowType guid = _pvp->AddDynamicCreatureData(entry, map, x, y, z, o, spawntimeDelay))
     {
         AddCre(type, guid, entry);
         return true;
@@ -137,7 +237,7 @@ bool OPvPCapturePoint::SetCapturePointData(uint32 entry, uint32 map, float x, fl
         return false;
     }
 
-    m_capturePointSpawnId = sObjectMgr->AddGOData(entry, map, x, y, z, o, 0, rotation0, rotation1, rotation2, rotation3);
+    m_capturePointSpawnId = _pvp->AddDynamicGameObjectData(entry, map, x, y, z, o, 0, rotation0, rotation1, rotation2, rotation3);
     if (!m_capturePointSpawnId)
         return false;
 
@@ -185,7 +285,7 @@ bool OPvPCapturePoint::DelCreature(uint32 type)
     stmt->SetData(2, 0);  // instance id, always 0 for world maps
     CharacterDatabase.Execute(stmt);
 
-    sObjectMgr->DeleteCreatureData(spawnId);
+    _pvp->DeleteDynamicCreatureData(spawnId);
     _creatureTypes[_creatures[type]] = 0;
     _creatures[type] = 0;
     return true;
@@ -207,7 +307,7 @@ bool OPvPCapturePoint::DelObject(uint32 type)
         go->Delete();
     }
 
-    sObjectMgr->DeleteGOData(spawnId);
+    _pvp->DeleteDynamicGameObjectData(spawnId);
     _objectTypes[_objects[type]] = 0;
     _objects[type] = 0;
     return true;
@@ -221,7 +321,7 @@ bool OPvPCapturePoint::DelCapturePoint()
         _capturePoint->Delete();
     }
 
-    sObjectMgr->DeleteGOData(m_capturePointSpawnId);
+    _pvp->DeleteDynamicGameObjectData(m_capturePointSpawnId);
     m_capturePointSpawnId = 0;
 
     return true;
@@ -268,11 +368,63 @@ void OutdoorPvP::DeleteSpawns()
     }
 
     _capturePoints.clear();
+
+    {
+        std::lock_guard<std::mutex> dataGuard(_dynamicDataLock);
+
+        if (!_dynamicCreatureData.empty() || !_dynamicGameObjectData.empty() || !_suppressedGridCreatures.empty())
+        {
+            auto& registry = GetDynamicSpawnRegistry();
+            std::unique_lock<std::shared_mutex> lock(registry.Lock);
+
+            for (auto& [spawnId, data] : _dynamicCreatureData)
+            {
+                UnregisterDynamicCreatureGridLocked(registry, spawnId, data.get());
+                registry.Creatures.erase(spawnId);
+                _retiredCreatureData.push_back(std::move(data));
+            }
+
+            for (auto& [spawnId, data] : _dynamicGameObjectData)
+            {
+                UnregisterDynamicGameObjectGridLocked(registry, spawnId, data.get());
+                registry.GameObjects.erase(spawnId);
+                _retiredGameObjectData.push_back(std::move(data));
+            }
+
+            for (ObjectGuid::LowType spawnId : _suppressedGridCreatures)
+                registry.SuppressedCreatures.erase(spawnId);
+
+            registry.ActiveCount.store(static_cast<uint32>(registry.Creatures.size() + registry.GameObjects.size()), std::memory_order_release);
+            registry.SuppressedCount.store(static_cast<uint32>(registry.SuppressedCreatures.size()), std::memory_order_release);
+        }
+
+        _dynamicCreatureData.clear();
+        _dynamicGameObjectData.clear();
+        _suppressedGridCreatures.clear();
+    }
 }
+
+OutdoorPvP::OutdoorPvP() = default;
 
 OutdoorPvP::~OutdoorPvP()
 {
     DeleteSpawns();
+    SweepRetiredDynamicData();
+
+    std::lock_guard<std::mutex> dataGuard(_dynamicDataLock);
+    if (!_retiredCreatureData.empty() || !_retiredGameObjectData.empty())
+    {
+        auto& registry = GetDynamicSpawnRegistry();
+        std::unique_lock<std::shared_mutex> lock(registry.Lock);
+        for (auto& data : _retiredCreatureData)
+            registry.DeferredRetiredCreatures.push_back(std::move(data));
+
+        for (auto& data : _retiredGameObjectData)
+            registry.DeferredRetiredGameObjects.push_back(std::move(data));
+
+        _retiredCreatureData.clear();
+        _retiredGameObjectData.clear();
+    }
 }
 
 void OutdoorPvP::HandlePlayerEnterZone(Player* player, uint32 /*zone*/)
@@ -304,6 +456,8 @@ void OutdoorPvP::HandlePlayerResurrects(Player* /*player*/, uint32 /*zone*/)
 
 bool OutdoorPvP::Update(uint32 diff)
 {
+    SweepRetiredDynamicData();
+
     bool objective_changed = false;
     for (auto& capturePoint : _capturePoints)
     {
@@ -735,4 +889,340 @@ OPvPCapturePoint* OutdoorPvP::GetCapturePoint(ObjectGuid::LowType spawnId) const
     }
 
     return nullptr;
+}
+
+ObjectGuid::LowType OutdoorPvP::AddDynamicGameObjectData(uint32 entry, uint32 mapId, float x, float y, float z, float o,
+    uint32 spawntimeDelay, float rotation0, float rotation1, float rotation2, float rotation3)
+{
+    GameObjectTemplate const* goinfo = sObjectMgr->GetGameObjectTemplate(entry);
+    if (!goinfo)
+        return 0;
+
+    Map* map = _map && _map->GetId() == mapId ? _map : sMapMgr->CreateBaseMap(mapId);
+    if (!map)
+        return 0;
+
+    ObjectGuid::LowType const spawnId = sObjectMgr->GenerateGameObjectSpawnId();
+
+    std::unique_ptr<GameObjectData> data = std::make_unique<GameObjectData>();
+    data->spawnId       = spawnId;
+    data->id            = entry;
+    data->mapid         = mapId;
+    data->posX          = x;
+    data->posY          = y;
+    data->posZ          = z;
+    data->orientation   = o;
+    data->rotation.x    = rotation0;
+    data->rotation.y    = rotation1;
+    data->rotation.z    = rotation2;
+    data->rotation.w    = rotation3;
+    data->spawntimesecs = spawntimeDelay;
+    data->animprogress  = 100;
+    data->spawnMask     = 1;
+    data->go_state      = GO_STATE_READY;
+    data->phaseMask     = PHASEMASK_NORMAL;
+    data->artKit        = goinfo->type == GAMEOBJECT_TYPE_CAPTURE_POINT ? 21 : 0;
+    data->dbData        = false;
+    data->spawnGroupId  = 0;
+
+    GameObjectData const* rawData = data.get();
+    {
+        std::lock_guard<std::mutex> dataGuard(_dynamicDataLock);
+        _dynamicGameObjectData[spawnId] = std::move(data);
+    }
+
+    {
+        auto& registry = GetDynamicSpawnRegistry();
+        std::unique_lock<std::shared_mutex> lock(registry.Lock);
+        registry.GameObjects[spawnId] = rawData;
+        RegisterDynamicGameObjectGridLocked(registry, spawnId, rawData);
+        registry.ActiveCount.store(static_cast<uint32>(registry.Creatures.size() + registry.GameObjects.size()), std::memory_order_release);
+    }
+
+    if (!map->Instanceable() && map->IsGridLoaded(x, y))
+    {
+        GameObject* go = sObjectMgr->IsGameObjectStaticTransport(rawData->id) ? new StaticTransport() : new GameObject();
+        if (!go->LoadGameObjectFromDB(spawnId, map))
+        {
+            LOG_ERROR("sql.sql", "OutdoorPvP::AddDynamicGameObjectData: cannot add gameobject entry {} to map", entry);
+            delete go;
+
+            {
+                auto& registry = GetDynamicSpawnRegistry();
+                std::unique_lock<std::shared_mutex> lock(registry.Lock);
+                UnregisterDynamicGameObjectGridLocked(registry, spawnId, rawData);
+                registry.GameObjects.erase(spawnId);
+                registry.ActiveCount.store(static_cast<uint32>(registry.Creatures.size() + registry.GameObjects.size()), std::memory_order_release);
+            }
+
+            {
+                std::lock_guard<std::mutex> dataGuard(_dynamicDataLock);
+                _dynamicGameObjectData.erase(spawnId);
+            }
+
+            return 0;
+        }
+    }
+
+    LOG_DEBUG("outdoorpvp", "OutdoorPvP::AddDynamicGameObjectData: spawnId {} entry {} map {} x {} y {} z {} o {}",
+        spawnId, entry, mapId, x, y, z, o);
+
+    return spawnId;
+}
+
+ObjectGuid::LowType OutdoorPvP::AddDynamicCreatureData(uint32 entry, uint32 mapId, float x, float y, float z, float o,
+    uint32 spawntimeDelay)
+{
+    CreatureTemplate const* cInfo = sObjectMgr->GetCreatureTemplate(entry);
+    if (!cInfo)
+        return 0;
+
+    uint32 const level = cInfo->minlevel == cInfo->maxlevel ? cInfo->minlevel : urand(cInfo->minlevel, cInfo->maxlevel);
+    CreatureBaseStats const* stats = sObjectMgr->GetCreatureBaseStats(level, cInfo->unit_class);
+    Map* map = _map && _map->GetId() == mapId ? _map : sMapMgr->CreateBaseMap(mapId);
+    if (!map)
+        return 0;
+
+    ObjectGuid::LowType const spawnId = sObjectMgr->GenerateCreatureSpawnId();
+
+    std::unique_ptr<CreatureData> data = std::make_unique<CreatureData>();
+    data->spawnId         = spawnId;
+    data->id              = entry;
+    data->id2             = 0;
+    data->id3             = 0;
+    data->mapid           = mapId;
+    data->displayid       = 0;
+    data->equipmentId     = 0;
+    data->posX            = x;
+    data->posY            = y;
+    data->posZ            = z;
+    data->orientation     = o;
+    data->spawntimesecs   = spawntimeDelay;
+    data->wander_distance = 0;
+    data->currentwaypoint = 0;
+    data->curhealth       = stats->GenerateHealth(cInfo);
+    data->curmana         = stats->GenerateMana(cInfo);
+    data->movementType    = cInfo->MovementType;
+    data->spawnMask       = 1;
+    data->phaseMask       = PHASEMASK_NORMAL;
+    data->dbData          = false;
+    data->npcflag         = cInfo->npcflag;
+    data->unit_flags      = cInfo->unit_flags;
+    data->dynamicflags    = cInfo->dynamicflags;
+
+    CreatureData const* rawData = data.get();
+    {
+        std::lock_guard<std::mutex> dataGuard(_dynamicDataLock);
+        _dynamicCreatureData[spawnId] = std::move(data);
+    }
+
+    {
+        auto& registry = GetDynamicSpawnRegistry();
+        std::unique_lock<std::shared_mutex> lock(registry.Lock);
+        registry.Creatures[spawnId] = rawData;
+        RegisterDynamicCreatureGridLocked(registry, spawnId, rawData);
+        registry.ActiveCount.store(static_cast<uint32>(registry.Creatures.size() + registry.GameObjects.size()), std::memory_order_release);
+    }
+
+    if (!map->Instanceable() && map->IsGridLoaded(x, y))
+    {
+        Creature* creature = new Creature();
+        if (!creature->LoadCreatureFromDB(spawnId, map, true, true))
+        {
+            LOG_ERROR("sql.sql", "OutdoorPvP::AddDynamicCreatureData: Cannot add creature entry {} to map", entry);
+            delete creature;
+
+            {
+                auto& registry = GetDynamicSpawnRegistry();
+                std::unique_lock<std::shared_mutex> lock(registry.Lock);
+                UnregisterDynamicCreatureGridLocked(registry, spawnId, rawData);
+                registry.Creatures.erase(spawnId);
+                registry.ActiveCount.store(static_cast<uint32>(registry.Creatures.size() + registry.GameObjects.size()), std::memory_order_release);
+            }
+
+            {
+                std::lock_guard<std::mutex> dataGuard(_dynamicDataLock);
+                _dynamicCreatureData.erase(spawnId);
+            }
+
+            return 0;
+        }
+    }
+
+    return spawnId;
+}
+
+void OutdoorPvP::DeleteDynamicGameObjectData(ObjectGuid::LowType spawnId)
+{
+    if (!spawnId)
+        return;
+
+    std::lock_guard<std::mutex> dataGuard(_dynamicDataLock);
+    auto itr = _dynamicGameObjectData.find(spawnId);
+    if (itr == _dynamicGameObjectData.end())
+        return;
+
+    {
+        auto& registry = GetDynamicSpawnRegistry();
+        std::unique_lock<std::shared_mutex> lock(registry.Lock);
+        UnregisterDynamicGameObjectGridLocked(registry, spawnId, itr->second.get());
+        registry.GameObjects.erase(spawnId);
+        registry.ActiveCount.store(static_cast<uint32>(registry.Creatures.size() + registry.GameObjects.size()), std::memory_order_release);
+    }
+
+    _retiredGameObjectData.push_back(std::move(itr->second));
+    _dynamicGameObjectData.erase(itr);
+}
+
+void OutdoorPvP::DeleteDynamicCreatureData(ObjectGuid::LowType spawnId)
+{
+    if (!spawnId)
+        return;
+
+    std::lock_guard<std::mutex> dataGuard(_dynamicDataLock);
+    auto itr = _dynamicCreatureData.find(spawnId);
+    if (itr == _dynamicCreatureData.end())
+        return;
+
+    {
+        auto& registry = GetDynamicSpawnRegistry();
+        std::unique_lock<std::shared_mutex> lock(registry.Lock);
+        UnregisterDynamicCreatureGridLocked(registry, spawnId, itr->second.get());
+        registry.Creatures.erase(spawnId);
+        registry.ActiveCount.store(static_cast<uint32>(registry.Creatures.size() + registry.GameObjects.size()), std::memory_order_release);
+    }
+
+    _retiredCreatureData.push_back(std::move(itr->second));
+    _dynamicCreatureData.erase(itr);
+}
+
+void OutdoorPvP::SweepRetiredDynamicData()
+{
+    std::lock_guard<std::mutex> dataGuard(_dynamicDataLock);
+
+    if (!_retiredCreatureData.empty())
+    {
+        std::erase_if(_retiredCreatureData, [this](std::unique_ptr<CreatureData> const& data)
+        {
+            Map* targetMap = (_map && data->mapid == _map->GetId()) ? _map : sMapMgr->FindBaseMap(data->mapid);
+            if (!targetMap)
+                return true;
+
+            auto const& creatureStore = targetMap->GetCreatureBySpawnIdStore();
+            return creatureStore.find(data->spawnId) == creatureStore.end();
+        });
+    }
+
+    if (!_retiredGameObjectData.empty())
+    {
+        std::erase_if(_retiredGameObjectData, [this](std::unique_ptr<GameObjectData> const& data)
+        {
+            Map* targetMap = (_map && data->mapid == _map->GetId()) ? _map : sMapMgr->FindBaseMap(data->mapid);
+            if (!targetMap)
+                return true;
+
+            auto const& goStore = targetMap->GetGameObjectBySpawnIdStore();
+            return goStore.find(data->spawnId) == goStore.end();
+        });
+    }
+}
+
+void OutdoorPvP::SuppressOwnedGridCreature(ObjectGuid::LowType spawnId)
+{
+    if (!spawnId)
+        return;
+
+    {
+        std::lock_guard<std::mutex> dataGuard(_dynamicDataLock);
+        _suppressedGridCreatures.insert(spawnId);
+    }
+
+    SuppressGridCreature(spawnId);
+}
+
+void OutdoorPvP::UnsuppressOwnedGridCreature(ObjectGuid::LowType spawnId)
+{
+    if (!spawnId)
+        return;
+
+    {
+        std::lock_guard<std::mutex> dataGuard(_dynamicDataLock);
+        _suppressedGridCreatures.erase(spawnId);
+    }
+
+    UnsuppressGridCreature(spawnId);
+}
+
+CreatureData const* OutdoorPvP::GetDynamicCreatureData(ObjectGuid::LowType spawnId)
+{
+    auto& registry = GetDynamicSpawnRegistry();
+    if (registry.ActiveCount.load(std::memory_order_acquire) == 0)
+        return nullptr;
+
+    std::shared_lock<std::shared_mutex> lock(registry.Lock);
+    auto itr = registry.Creatures.find(spawnId);
+    return itr != registry.Creatures.end() ? itr->second : nullptr;
+}
+
+GameObjectData const* OutdoorPvP::GetDynamicGameObjectData(ObjectGuid::LowType spawnId)
+{
+    auto& registry = GetDynamicSpawnRegistry();
+    if (registry.ActiveCount.load(std::memory_order_acquire) == 0)
+        return nullptr;
+
+    std::shared_lock<std::shared_mutex> lock(registry.Lock);
+    auto itr = registry.GameObjects.find(spawnId);
+    return itr != registry.GameObjects.end() ? itr->second : nullptr;
+}
+
+void OutdoorPvP::GetDynamicGridSpawns(uint16 mapId, uint8 spawnMode, uint32 gridId,
+    std::set<ObjectGuid::LowType>& outCreatures, std::set<ObjectGuid::LowType>& outGameObjects)
+{
+    auto& registry = GetDynamicSpawnRegistry();
+    if (registry.ActiveCount.load(std::memory_order_acquire) == 0)
+        return;
+
+    std::shared_lock<std::shared_mutex> lock(registry.Lock);
+    auto mapItr = registry.GridSpawns.find(MAKE_PAIR32(mapId, spawnMode));
+    if (mapItr == registry.GridSpawns.end())
+        return;
+
+    auto gridItr = mapItr->second.find(gridId);
+    if (gridItr == mapItr->second.end())
+        return;
+
+    outCreatures.insert(gridItr->second.Creatures.begin(), gridItr->second.Creatures.end());
+    outGameObjects.insert(gridItr->second.GameObjects.begin(), gridItr->second.GameObjects.end());
+}
+
+void OutdoorPvP::SuppressGridCreature(ObjectGuid::LowType spawnId)
+{
+    if (!spawnId)
+        return;
+
+    auto& registry = GetDynamicSpawnRegistry();
+    std::unique_lock<std::shared_mutex> lock(registry.Lock);
+    registry.SuppressedCreatures.insert(spawnId);
+    registry.SuppressedCount.store(static_cast<uint32>(registry.SuppressedCreatures.size()), std::memory_order_release);
+}
+
+void OutdoorPvP::UnsuppressGridCreature(ObjectGuid::LowType spawnId)
+{
+    if (!spawnId)
+        return;
+
+    auto& registry = GetDynamicSpawnRegistry();
+    std::unique_lock<std::shared_mutex> lock(registry.Lock);
+    registry.SuppressedCreatures.erase(spawnId);
+    registry.SuppressedCount.store(static_cast<uint32>(registry.SuppressedCreatures.size()), std::memory_order_release);
+}
+
+bool OutdoorPvP::IsGridCreatureSuppressed(ObjectGuid::LowType spawnId)
+{
+    auto& registry = GetDynamicSpawnRegistry();
+    if (registry.SuppressedCount.load(std::memory_order_acquire) == 0)
+        return false;
+
+    std::shared_lock<std::shared_mutex> lock(registry.Lock);
+    return registry.SuppressedCreatures.contains(spawnId);
 }

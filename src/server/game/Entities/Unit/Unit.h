@@ -34,6 +34,7 @@
 #include <array>
 #include <boost/container/flat_map.hpp>
 #include <functional>
+#include <memory>
 #include <utility>
 
 #define WORLD_TRIGGER   12999
@@ -52,6 +53,7 @@ struct SpellValue;
 
 class AuraApplication;
 class Aura;
+class FrameArena;
 class UnitAura;
 class AuraEffect;
 class Creature;
@@ -2130,6 +2132,18 @@ public:
     // Movement info
     Movement::MoveSpline* movespline;
 
+    // Broadcast-once values update helpers
+    void BuildUpdate(UpdateDataMapType& data_map) override;
+    void BuildValuesUpdateBlockWithArena(UpdateData* data, Player* target, FrameArena& arena);
+    void BuildValuesUpdateBlockForObserver(UpdateData* data, Player* target, FrameArena* arena = nullptr);
+    void BuildValuesUpdateForObservers(UpdateDataMapType& dataMap, FrameArena& arena);
+    [[nodiscard]] uint64 GetValuesUpdateVersion() const;
+    void InvalidateValuesUpdateCache()
+    {
+        if (_valuesUpdateCache)
+            _valuesUpdateCache->Invalidate();
+    }
+
 protected:
     explicit Unit();
 
@@ -2241,8 +2255,12 @@ private:
     [[nodiscard]] float GetCombatRatingReduction(CombatRating cr) const;
     [[nodiscard]] uint32 GetCombatRatingDamageReduction(CombatRating cr, float rate, float cap, uint32 damage) const;
 
+    [[nodiscard]] uint32 ComputeValuesVisibleFlag(Player const* target) const;
+    [[nodiscard]] BroadcastValuesSlot const& BuildOrGetValuesUpdateSlot(uint8 updateType, uint32 visibleFlag,
+        bool hasPerCasterAuraState, bool hasHooks, FrameArena* arena);
+    void PatchValuesUpdateFields(uint8* valuesUpdateBuf, std::size_t bufSize,
+        BuildValuesCachePosPointers const& posPointers, uint32 baseOffset, Player* target) const;
     void PatchValuesUpdate(ByteBuffer& valuesUpdateBuf, BuildValuesCachePosPointers& posPointers, Player* target);
-    void InvalidateValuesUpdateCache() { _valuesUpdateCache.clear(); }
 
     [[nodiscard]] float processDummyAuras(float TakenTotalMod) const;
 
@@ -2279,8 +2297,7 @@ private:
 
     SpellHistory* _spellHistory;
 
-    typedef std::unordered_map<uint64 /*visibleFlag(uint32) + updateType(uint8)*/, BuildValuesCachedBuffer>  ValuesUpdateCache;
-    ValuesUpdateCache _valuesUpdateCache;
+    std::unique_ptr<BroadcastValuesCache> _valuesUpdateCache;
 };
 
 namespace Acore

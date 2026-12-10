@@ -16,37 +16,68 @@
  */
 
 #include "Map.h"
+#include "AsyncPathingPool.h"
 #include "Battleground.h"
 #include "CellImpl.h"
 #include "Chat.h"
+#include "ConditionMgr.h"
 #include "DisableMgr.h"
 #include "DynamicTree.h"
 #include "GameTime.h"
 #include "Geometry.h"
 #include "GridNotifiers.h"
 #include "Group.h"
-#include "InstanceScript.h"
 #include "IVMapMgr.h"
+#include "InstanceScript.h"
 #include "LFGMgr.h"
 #include "MapGrid.h"
 #include "MapInstanced.h"
 #include "Metric.h"
 #include "MiscPackets.h"
+#include "MotionMaster.h"
 #include "Object.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
+#include "PathGenerator.h"
 #include "Pet.h"
 #include "PoolMgr.h"
+#include "RandomMovementGenerator.h"
 #include "ScriptMgr.h"
 #include "TC9Sidecar.h"
+#include "TargetedMovementGenerator.h"
+#include "TemporarySummon.h"
 #include "Transport.h"
 #include "VMapFactory.h"
-#include "Vehicle.h"
 #include "VMapMgr2.h"
+#include "Vehicle.h"
 #include "Weather.h"
 #include "WeatherMgr.h"
+#include <deque>
 
 #define MAP_INVALID_ZONE        0xFFFFFFFF
+
+std::atomic<uint64> Map::_defaultPathBudgetUs{ 3000 };
+std::atomic<bool> Map::_tickProfilerEnabled{ false };
+
+void Map::SetDefaultPathBudgetUs(uint64 budgetUs)
+{
+    _defaultPathBudgetUs.store(budgetUs, std::memory_order_relaxed);
+}
+
+uint64 Map::GetDefaultPathBudgetUs()
+{
+    return _defaultPathBudgetUs.load(std::memory_order_relaxed);
+}
+
+void Map::SetTickProfilerEnabled(bool enabled)
+{
+    _tickProfilerEnabled.store(enabled, std::memory_order_relaxed);
+}
+
+bool Map::IsTickProfilerEnabled()
+{
+    return _tickProfilerEnabled.load(std::memory_order_relaxed);
+}
 
 ZoneDynamicInfo::ZoneDynamicInfo() : MusicId(0), DefaultWeather(nullptr), WeatherId(WEATHER_STATE_FINE),
                                      WeatherGrade(0.0f), OverrideLightId(0), LightFadeInTime(0) { }
@@ -54,6 +85,9 @@ ZoneDynamicInfo::ZoneDynamicInfo() : MusicId(0), DefaultWeather(nullptr), Weathe
 Map::~Map()
 {
     // UnloadAll must be called before deleting the map
+
+    if (_asyncPathResults)
+        _asyncPathResults->Close();
 
     // Kill all scheduled events without executing them, since the map and its objects are being destroyed.
     // This prevents events from running on invalid or deleted objects during map destruction.
@@ -69,9 +103,12 @@ Map::Map(uint32 id, uint32 InstanceId, uint8 SpawnMode, Map* _parent) :
     _mapGridManager(this), i_mapEntry(sMapStore.LookupEntry(id)), _mapCollisionData(*this, _parent),
     i_spawnMode(SpawnMode), i_InstanceId(InstanceId), m_unloadTimer(0),
     m_VisibleDistance(DEFAULT_VISIBILITY_DISTANCE), _instanceResetPeriod(0),
-    _transportsUpdateIter(_transports.end()), i_scriptLock(false), _defaultLight(GetDefaultMapLight(id))
+    _transportsUpdateIter(_transports.end()), i_scriptLock(false), _defaultLight(GetDefaultMapLight(id)),
+    _asyncPathResults(std::make_shared<AsyncPathResultQueue>()), _pathBudgetUs(GetDefaultPathBudgetUs())
 {
     m_parentMap = (_parent ? _parent : this);
+
+    _mapGridManager.SetTileScope(&_tileScope);
 
     _zonePlayerCountMap.clear();
     _updatableObjectListRecheckTimer.SetInterval(UPDATABLE_OBJECT_LIST_RECHECK_TIMER);
@@ -116,6 +153,12 @@ template<class T>
 void Map::AddToGrid(T* obj, Cell const& cell)
 {
     MapGridType* grid = GetMapGrid(cell.GridX(), cell.GridY());
+    if (!grid)
+    {
+        LogOutOfScopeGridAccess("AddToGrid", cell.GridX(), cell.GridY(), obj->GetGUID());
+        return;
+    }
+
     grid->AddGridObject<T>(cell.CellX(), cell.CellY(), obj);
 
     obj->SetCurrentCell(cell);
@@ -125,6 +168,12 @@ template<>
 void Map::AddToGrid(Creature* obj, Cell const& cell)
 {
     MapGridType* grid = GetMapGrid(cell.GridX(), cell.GridY());
+    if (!grid)
+    {
+        LogOutOfScopeGridAccess("AddToGrid", cell.GridX(), cell.GridY(), obj->GetGUID());
+        return;
+    }
+
     grid->AddGridObject(cell.CellX(), cell.CellY(), obj);
     if (obj->IsFarVisible())
         grid->AddFarVisibleObject(cell.CellX(), cell.CellY(), obj);
@@ -136,6 +185,12 @@ template<>
 void Map::AddToGrid(GameObject* obj, Cell const& cell)
 {
     MapGridType* grid = GetMapGrid(cell.GridX(), cell.GridY());
+    if (!grid)
+    {
+        LogOutOfScopeGridAccess("AddToGrid", cell.GridX(), cell.GridY(), obj->GetGUID());
+        return;
+    }
+
     grid->AddGridObject(cell.CellX(), cell.CellY(), obj);
     if (obj->IsFarVisible())
         grid->AddFarVisibleObject(cell.CellX(), cell.CellY(), obj);
@@ -147,6 +202,12 @@ template<>
 void Map::AddToGrid(Player* obj, Cell const& cell)
 {
     MapGridType* grid = GetMapGrid(cell.GridX(), cell.GridY());
+    if (!grid)
+    {
+        LogOutOfScopeGridAccess("AddToGrid", cell.GridX(), cell.GridY(), obj->GetGUID());
+        return;
+    }
+
     grid->AddGridObject(cell.CellX(), cell.CellY(), obj);
 }
 
@@ -154,6 +215,12 @@ template<>
 void Map::AddToGrid(Corpse* obj, Cell const& cell)
 {
     MapGridType* grid = GetMapGrid(cell.GridX(), cell.GridY());
+    if (!grid)
+    {
+        LogOutOfScopeGridAccess("AddToGrid", cell.GridX(), cell.GridY(), obj->GetGUID());
+        return;
+    }
+
     // Corpses are a special object type - they can be added to grid via a call to AddToMap
     // or loaded through ObjectGridLoader.
     // Both corpses loaded from database and these freshly generated by Player::CreateCoprse are added to _corpsesByCell
@@ -180,14 +247,15 @@ void Map::DeleteFromWorld(Player* player)
     delete player;
 }
 
-void Map::EnsureGridCreated(GridCoord const& gridCoord)
+bool Map::EnsureGridCreated(GridCoord const& gridCoord)
 {
-    _mapGridManager.CreateGrid(gridCoord.x_coord, gridCoord.y_coord);
+    return _mapGridManager.CreateGrid(gridCoord.x_coord, gridCoord.y_coord);
 }
 
 bool Map::EnsureGridLoaded(Cell const& cell)
 {
-    EnsureGridCreated(GridCoord(cell.GridX(), cell.GridY()));
+    if (!EnsureGridCreated(GridCoord(cell.GridX(), cell.GridY())))
+        return false;
 
     if (_mapGridManager.LoadGrid(cell.GridX(), cell.GridY()))
     {
@@ -196,6 +264,50 @@ bool Map::EnsureGridLoaded(Cell const& cell)
     }
 
     return false;
+}
+
+void Map::ApplyTileScope(MapTileScope const& scope, bool preloadObjects)
+{
+    _tileScope = scope;
+    _mapGridManager.SetTileScope(&_tileScope);
+    _loggedOutOfScopeAddGrids.reset();
+    PreloadScopedTiles(preloadObjects);
+}
+
+void Map::PreloadScopedTiles(bool loadObjects)
+{
+    bool loadedAny = false;
+    _tileScope.ForEachAllowedTile([this, loadObjects, &loadedAny](uint32 gx, uint32 gy)
+    {
+        EnsureGridCreated(GridCoord(gx, gy));
+        if (loadObjects && _mapGridManager.LoadGrid(gx, gy))
+            loadedAny = true;
+    });
+
+    if (loadedAny)
+        Balance();
+
+    if (_tileScope.IsRestricted() || _tileScope.AllowedTileCount() > 0)
+    {
+        _tileScope.Freeze();
+        _mapCollisionData.Seal();
+    }
+}
+
+void Map::LogOutOfScopeGridAccess(char const* caller, uint32 gx, uint32 gy, ObjectGuid guid)
+{
+    if (!MapGridManager::IsValidGridCoordinates(gx, gy))
+    {
+        LOG_ERROR("maps", "Map::{}: invalid grid [{}, {}] for {} on map {}", caller, gx, gy, guid.ToString(), GetId());
+        return;
+    }
+
+    std::size_t const bit = static_cast<std::size_t>(gy) * MAX_NUMBER_OF_GRIDS + gx;
+    if (!_loggedOutOfScopeAddGrids.test(bit))
+    {
+        _loggedOutOfScopeAddGrids.set(bit);
+        LOG_ERROR("maps", "Map::{}: out-of-scope grid [{}, {}] for {} on map {}", caller, gx, gy, guid.ToString(), GetId());
+    }
 }
 
 MapGridType* Map::GetMapGrid(uint16 const x, uint16 const y)
@@ -220,9 +332,17 @@ void Map::LoadGrid(float x, float y)
 
 void Map::LoadAllGrids()
 {
-    for (uint32 cellX = 0; cellX < TOTAL_NUMBER_OF_CELLS_PER_MAP; cellX++)
-        for (uint32 cellY = 0; cellY < TOTAL_NUMBER_OF_CELLS_PER_MAP; cellY++)
-            LoadGrid((cellX + 0.5f - CENTER_GRID_CELL_ID) * SIZE_OF_GRID_CELL, (cellY + 0.5f - CENTER_GRID_CELL_ID) * SIZE_OF_GRID_CELL);
+    for (uint32 gridX = 0; gridX < MAX_NUMBER_OF_GRIDS; ++gridX)
+    {
+        for (uint32 gridY = 0; gridY < MAX_NUMBER_OF_GRIDS; ++gridY)
+        {
+            if (_tileScope.IsRestricted() && !_tileScope.Contains(gridX, gridY))
+                continue;
+
+            if (EnsureGridCreated(GridCoord(gridX, gridY)) && _mapGridManager.LoadGrid(gridX, gridY))
+                Balance();
+        }
+    }
 }
 
 void Map::LoadGridsInRange(Position const& center, float radius)
@@ -267,6 +387,12 @@ bool Map::AddPlayerToMap(Player* player)
 
     Cell cell(cellCoord);
     LoadGridsInRange(*player, MAX_VISIBILITY_DISTANCE);
+    if (!GetMapGrid(cell.GridX(), cell.GridY()))
+    {
+        LogOutOfScopeGridAccess("AddPlayerToMap", cell.GridX(), cell.GridY(), player->GetGUID());
+        return false;
+    }
+
     AddToGrid(player, cell);
 
     // Check if we are adding to correct map
@@ -335,6 +461,12 @@ bool Map::AddToMap(T* obj, bool checkTransport)
         EnsureGridLoaded(cell);
     else
         EnsureGridCreated(GridCoord(cell.GridX(), cell.GridY()));
+
+    if (!GetMapGrid(cell.GridX(), cell.GridY()))
+    {
+        LogOutOfScopeGridAccess("AddToMap", cell.GridX(), cell.GridY(), obj->GetGUID());
+        return false;
+    }
 
     AddToGrid(obj, cell);
 
@@ -439,23 +571,41 @@ void Map::UpdatePlayerZoneStats(uint32 oldZone, uint32 newZone)
 
 void Map::Update(const uint32 t_diff, const uint32 s_diff, bool  /*thread*/)
 {
+    _pathSpentUsThisTick = 0;
+    if (!_hasCustomPathBudget)
+        _pathBudgetUs = GetDefaultPathBudgetUs();
+
+    bool const profileEnabled = IsTickProfilerEnabled();
+    ScopedStageTimer totalTimer(_tickProfile, TickStage::MapTotal, profileEnabled);
+
     if (t_diff)
+    {
+        ScopedStageTimer dynamicTreeTimer(_tickProfile, TickStage::MapDynamicTree, profileEnabled);
         _mapCollisionData.GetDynamicTree().update(t_diff);
+    }
+
+    DrainAsyncPathResults();
 
     // Update world sessions and players
-    for (m_mapRefIter = m_mapRefMgr.begin(); m_mapRefIter != m_mapRefMgr.end(); ++m_mapRefIter)
     {
-        Player* player = m_mapRefIter->GetSource();
-        if (player && player->IsInWorld())
+        ScopedStageTimer sessionsTimer(_tickProfile, TickStage::MapSessions, profileEnabled);
+        for (m_mapRefIter = m_mapRefMgr.begin(); m_mapRefIter != m_mapRefMgr.end(); ++m_mapRefIter)
         {
-            // Update session
-            WorldSession* session = player->GetSession();
-            MapSessionFilter updater(session);
-            session->Update(s_diff, updater);
+            Player* player = m_mapRefIter->GetSource();
+            if (player && player->IsInWorld())
+            {
+                // Update session
+                WorldSession* session = player->GetSession();
+                MapSessionFilter updater(session);
+                session->Update(s_diff, updater);
 
-            // update players at tick
-            if (!t_diff)
-                player->Update(s_diff);
+                // update players at tick
+                if (!t_diff)
+                {
+                    RefreshSpatialEntityFlags(player);
+                    player->Update(s_diff);
+                }
+            }
         }
     }
 
@@ -463,6 +613,7 @@ void Map::Update(const uint32 t_diff, const uint32 s_diff, bool  /*thread*/)
 
     if (!t_diff)
     {
+        ScopedStageTimer visTimer(_tickProfile, TickStage::MapVisibility, profileEnabled);
         HandleDelayedVisibility();
         return;
     }
@@ -483,54 +634,73 @@ void Map::Update(const uint32 t_diff, const uint32 s_diff, bool  /*thread*/)
     resetMarkedCells();
 
     // Update players
-    for (m_mapRefIter = m_mapRefMgr.begin(); m_mapRefIter != m_mapRefMgr.end(); ++m_mapRefIter)
     {
-        Player* player = m_mapRefIter->GetSource();
-
-        if (!player || !player->IsInWorld())
-            continue;
-
-        player->Update(s_diff);
-
-        if (_updatableObjectListRecheckTimer.Passed())
+        ScopedStageTimer playersTimer(_tickProfile, TickStage::MapPlayers, profileEnabled);
+        for (m_mapRefIter = m_mapRefMgr.begin(); m_mapRefIter != m_mapRefMgr.end(); ++m_mapRefIter)
         {
-            MarkNearbyCellsOf(player);
+            Player* player = m_mapRefIter->GetSource();
 
-            // If player is using far sight, update viewpoint
-            if (WorldObject* viewPoint = player->GetViewpoint())
+            if (!player || !player->IsInWorld())
+                continue;
+
+            RefreshSpatialEntityFlags(player);
+            player->Update(s_diff);
+
+            if (_updatableObjectListRecheckTimer.Passed())
             {
-                if (Creature* viewCreature = viewPoint->ToCreature())
-                    MarkNearbyCellsOf(viewCreature);
-                else if (DynamicObject* viewObject = viewPoint->ToDynObject())
-                    MarkNearbyCellsOf(viewObject);
+                MarkNearbyCellsOf(player);
+
+                // If player is using far sight, update viewpoint
+                if (WorldObject* viewPoint = player->GetViewpoint())
+                {
+                    if (Creature* viewCreature = viewPoint->ToCreature())
+                        MarkNearbyCellsOf(viewCreature);
+                    else if (DynamicObject* viewObject = viewPoint->ToDynObject())
+                        MarkNearbyCellsOf(viewObject);
+                }
             }
         }
     }
 
-    UpdateNonPlayerObjects(t_diff);
+    {
+        ScopedStageTimer nonPlayersTimer(_tickProfile, TickStage::MapNonPlayerObjects, profileEnabled);
+        UpdateNonPlayerObjects(t_diff);
+    }
 
     SendObjectUpdates();
 
     ///- Process necessary scripts
-    if (!m_scriptSchedule.empty())
     {
-        i_scriptLock = true;
-        ScriptsProcess();
-        i_scriptLock = false;
+        ScopedStageTimer scriptsTimer(_tickProfile, TickStage::MapScriptsMisc, profileEnabled);
+        if (!m_scriptSchedule.empty())
+        {
+            i_scriptLock = true;
+            ScriptsProcess();
+            i_scriptLock = false;
+        }
     }
 
-    MoveAllCreaturesInMoveList();
-    MoveAllGameObjectsInMoveList();
-    MoveAllDynamicObjectsInMoveList();
+    {
+        ScopedStageTimer moveListsTimer(_tickProfile, TickStage::MapMoveLists, profileEnabled);
+        MoveAllCreaturesInMoveList();
+        MoveAllGameObjectsInMoveList();
+        MoveAllDynamicObjectsInMoveList();
+    }
 
-    HandleDelayedVisibility();
+    {
+        ScopedStageTimer visTimer(_tickProfile, TickStage::MapVisibility, profileEnabled);
+        HandleDelayedVisibility();
+    }
 
-    UpdatePlayersRedirectKickEvent(t_diff);
+    {
+        ScopedStageTimer miscTimer(_tickProfile, TickStage::MapScriptsMisc, profileEnabled);
+        UpdatePlayersRedirectKickEvent(t_diff);
 
-    UpdateWeather(t_diff);
-    UpdateExpiredCorpses(t_diff);
+        UpdateWeather(t_diff);
+        UpdateExpiredCorpses(t_diff);
 
-    sScriptMgr->OnMapUpdate(this, t_diff);
+        sScriptMgr->OnMapUpdate(this, t_diff);
+    }
 
     METRIC_VALUE("map_creatures", uint64(GetObjectsStore().Size<Creature>()),
         METRIC_TAG("map_id", std::to_string(GetId())),
@@ -646,7 +816,8 @@ void Map::AddWorldObjectToFarVisibleMap(WorldObject* obj)
 
         Cell curr_cell = creature->GetCurrentCell();
         MapGridType* grid = GetMapGrid(curr_cell.GridX(), curr_cell.GridY());
-        grid->AddFarVisibleObject(curr_cell.CellX(), curr_cell.CellY(), creature);
+        if (grid)
+            grid->AddFarVisibleObject(curr_cell.CellX(), curr_cell.CellY(), creature);
     }
     else if (GameObject* go = obj->ToGameObject())
     {
@@ -655,7 +826,8 @@ void Map::AddWorldObjectToFarVisibleMap(WorldObject* obj)
 
         Cell curr_cell = go->GetCurrentCell();
         MapGridType* grid = GetMapGrid(curr_cell.GridX(), curr_cell.GridY());
-        grid->AddFarVisibleObject(curr_cell.CellX(), curr_cell.CellY(), go);
+        if (grid)
+            grid->AddFarVisibleObject(curr_cell.CellX(), curr_cell.CellY(), go);
     }
 }
 
@@ -665,13 +837,15 @@ void Map::RemoveWorldObjectFromFarVisibleMap(WorldObject* obj)
     {
         Cell curr_cell = creature->GetCurrentCell();
         MapGridType* grid = GetMapGrid(curr_cell.GridX(), curr_cell.GridY());
-        grid->RemoveFarVisibleObject(curr_cell.CellX(), curr_cell.CellY(), creature);
+        if (grid)
+            grid->RemoveFarVisibleObject(curr_cell.CellX(), curr_cell.CellY(), creature);
     }
     else if (GameObject* go = obj->ToGameObject())
     {
         Cell curr_cell = go->GetCurrentCell();
         MapGridType* grid = GetMapGrid(curr_cell.GridX(), curr_cell.GridY());
-        grid->RemoveFarVisibleObject(curr_cell.CellX(), curr_cell.CellY(), go);
+        if (grid)
+            grid->RemoveFarVisibleObject(curr_cell.CellX(), curr_cell.CellY(), go);
     }
 }
 
@@ -812,12 +986,19 @@ void Map::PlayerRelocation(Player* player, float x, float y, float z, float o)
 
     if (old_cell.DiffGrid(new_cell) || old_cell.DiffCell(new_cell))
     {
-        player->RemoveFromGrid();
-
         if (old_cell.DiffGrid(new_cell))
             EnsureGridLoaded(new_cell);
 
-        AddToGrid(player, new_cell);
+        if (GetMapGrid(new_cell.GridX(), new_cell.GridY()))
+        {
+            player->RemoveFromGrid();
+            AddToGrid(player, new_cell);
+        }
+        else
+        {
+            LogOutOfScopeGridAccess("PlayerRelocation", new_cell.GridX(), new_cell.GridY(), player->GetGUID());
+            return;
+        }
     }
 
     player->Relocate(x, y, z, o);
@@ -971,6 +1152,15 @@ void Map::MoveAllCreaturesInMoveList()
 
         Cell const& old_cell = c->GetCurrentCell();
         Cell new_cell(c->GetPositionX(), c->GetPositionY());
+        if (old_cell.DiffGrid(new_cell))
+            EnsureGridLoaded(new_cell);
+
+        if (!GetMapGrid(new_cell.GridX(), new_cell.GridY()))
+        {
+            LogOutOfScopeGridAccess("MoveAllCreaturesInMoveList", new_cell.GridX(), new_cell.GridY(), c->GetGUID());
+            continue;
+        }
+
         if (c->IsFarVisible())
         {
             // Removes via GetCurrentCell, added back in AddToGrid
@@ -978,8 +1168,6 @@ void Map::MoveAllCreaturesInMoveList()
         }
 
         c->RemoveFromGrid();
-        if (old_cell.DiffGrid(new_cell))
-            EnsureGridLoaded(new_cell);
         AddToGrid(c, new_cell);
     }
     _creaturesToMove.clear();
@@ -1005,6 +1193,14 @@ void Map::MoveAllGameObjectsInMoveList()
 
         Cell const& old_cell = go->GetCurrentCell();
         Cell new_cell(go->GetPositionX(), go->GetPositionY());
+        if (old_cell.DiffGrid(new_cell))
+            EnsureGridLoaded(new_cell);
+
+        if (!GetMapGrid(new_cell.GridX(), new_cell.GridY()))
+        {
+            LogOutOfScopeGridAccess("MoveAllGameObjectsInMoveList", new_cell.GridX(), new_cell.GridY(), go->GetGUID());
+            continue;
+        }
 
         if (go->IsFarVisible())
         {
@@ -1013,8 +1209,6 @@ void Map::MoveAllGameObjectsInMoveList()
         }
 
         go->RemoveFromGrid();
-        if (old_cell.DiffGrid(new_cell))
-            EnsureGridLoaded(new_cell);
         AddToGrid(go, new_cell);
     }
     _gameObjectsToMove.clear();
@@ -1040,10 +1234,16 @@ void Map::MoveAllDynamicObjectsInMoveList()
 
         Cell const& old_cell = dynObj->GetCurrentCell();
         Cell new_cell(dynObj->GetPositionX(), dynObj->GetPositionY());
-
-        dynObj->RemoveFromGrid();
         if (old_cell.DiffGrid(new_cell))
             EnsureGridLoaded(new_cell);
+
+        if (!GetMapGrid(new_cell.GridX(), new_cell.GridY()))
+        {
+            LogOutOfScopeGridAccess("MoveAllDynamicObjectsInMoveList", new_cell.GridX(), new_cell.GridY(), dynObj->GetGUID());
+            continue;
+        }
+
+        dynObj->RemoveFromGrid();
         AddToGrid(dynObj, new_cell);
     }
     _dynamicObjectsToMove.clear();
@@ -1077,16 +1277,23 @@ void Map::RemoveAllPlayers()
 
 void Map::UnloadAll()
 {
+    if (_asyncPathResults)
+        _asyncPathResults->Close();
+
     // clear all delayed moves, useless anyway do this moves before map unload.
     _creaturesToMove.clear();
     _gameObjectsToMove.clear();
+    _dynamicObjectsToMove.clear();
 
     for (GridRefMgr<MapGridType>::iterator i = GridRefMgr<MapGridType>::begin(); i != GridRefMgr<MapGridType>::end();)
     {
         MapGridType* grid = i->GetSource();
         ++i;
         if (grid)
-            UnloadGrid(*grid);
+        {
+            _mapGridManager.UnloadGrid(grid->GetX(), grid->GetY(), true);
+            ASSERT(i_objectsToRemove.empty());
+        }
     }
 
     // pussywizard: crashfix, some npc can be left on transport (not a default passenger)
@@ -1116,12 +1323,18 @@ void Map::UnloadAll()
     _corpsesByGrid.clear();
     _corpsesByPlayer.clear();
     _corpseBones.clear();
+
+    _spatialHash.Clear();
+    _hotEntityTable.Clear();
+    _maxEntityExtent = 32.0f;
 }
 
 std::shared_ptr<GridTerrainData> Map::GetGridTerrainDataSharedPtr(GridCoord const& gridCoord)
 {
     MapGridType* grid = _mapGridManager.GetGrid(gridCoord.x_coord, gridCoord.y_coord);
-    ASSERT(grid); // Grid should always exist during this call
+    if (!grid)
+        return {};
+
     return grid->GetTerrainDataSharedPtr();
 }
 
@@ -1132,7 +1345,11 @@ GridTerrainData* Map::GetGridTerrainData(GridCoord const& gridCoord)
 
     // ensure GridMap is created
     EnsureGridCreated(gridCoord);
-    return _mapGridManager.GetGrid(gridCoord.x_coord, gridCoord.y_coord)->GetTerrainData();
+    MapGridType* grid = _mapGridManager.GetGrid(gridCoord.x_coord, gridCoord.y_coord);
+    if (!grid)
+        return nullptr;
+
+    return grid->GetTerrainData();
 }
 
 GridTerrainData* Map::GetGridTerrainData(float x, float y)
@@ -1733,6 +1950,9 @@ void Map::SendRemoveTransports(Player* player)
 
 void Map::SendObjectUpdates()
 {
+    _updateArena.Reset();
+    ScopedStageTimer updateTimer(_tickProfile, TickStage::MapSendObjectUpdates, IsTickProfilerEnabled());
+
     UpdateDataMapType update_players;
 
     while (!_updateObjects.empty())
@@ -1741,7 +1961,11 @@ void Map::SendObjectUpdates()
         ASSERT(obj->IsInWorld());
 
         _updateObjects.erase(_updateObjects.begin());
-        obj->BuildUpdate(update_players);
+
+        if (Unit* unit = obj->ToUnit())
+            unit->BuildValuesUpdateForObservers(update_players, _updateArena);
+        else
+            obj->BuildUpdate(update_players);
     }
 
     WorldPacket packet;                                     // here we allocate a std::vector with a size of 0x10000
@@ -1756,6 +1980,713 @@ void Map::SendObjectUpdates()
         iter->second.BuildPacket(packet);
         iter->first->SendDirectMessage(&packet);
         packet.clear();                                     // clean the string
+    }
+}
+
+void Map::RecordPathSpentUs(uint64 elapsedUs)
+{
+    _pathSpentUsThisTick += elapsedUs;
+    if (IsTickProfilerEnabled())
+        _tickProfile.Record(TickStage::MapPathfindingSync, elapsedUs);
+}
+
+uint64 Map::EnqueueAsyncPath(AsyncPathRequest&& request)
+{
+    if (!_asyncPathResults || _asyncPathResults->IsClosed() || !sAsyncPathingPool->IsRunning())
+        return 0;
+
+    if (!request.ResultQueue)
+        request.ResultQueue = _asyncPathResults;
+
+    if (!request.NavMesh)
+        request.NavMesh = _mapCollisionData.GetMMapNavMeshSharedPtr();
+
+    if (!request.NavMesh)
+        return 0;
+
+    if (!request.NavMeshLock && !_mapCollisionData.IsSealed())
+        request.NavMeshLock = _mapCollisionData.GetMMapNavMeshLock();
+
+    if (request.RequestId == 0)
+        request.RequestId = sAsyncPathingPool->NextRequestId();
+
+    uint64 const requestId = request.RequestId;
+    if (!sAsyncPathingPool->Enqueue(std::move(request)))
+        return 0;
+
+    return requestId;
+}
+
+void Map::DrainAsyncPathResults()
+{
+    if (!_asyncPathResults)
+        return;
+
+    bool const profileEnabled = IsTickProfilerEnabled();
+    ScopedStageTimer drainTimer(_tickProfile, TickStage::MapPathfindingAsyncDrain, profileEnabled);
+
+    while (std::unique_ptr<AsyncPathResult> res = _asyncPathResults->Pop())
+    {
+        if (profileEnabled)
+        {
+            _tickProfile.Record(TickStage::PathAsyncQueueWait, res->QueueWaitUs);
+            _tickProfile.Record(TickStage::PathAsyncSolve, res->SolveUs);
+        }
+
+        Unit* unit = nullptr;
+        if (res->RequesterGuid.IsPlayer())
+        {
+            Player* player = ObjectAccessor::FindPlayer(res->RequesterGuid);
+            if (player && player->FindMap() == this)
+                unit = player;
+        }
+        else if (res->RequesterGuid.IsAnyTypeCreature())
+            unit = GetCreature(res->RequesterGuid);
+
+        if (!unit || !unit->IsInWorld() || !unit->IsAlive())
+            continue;
+
+        MotionMaster* motionMaster = unit->GetMotionMaster();
+        if (!motionMaster || motionMaster->empty())
+            continue;
+
+        MovementGenerator* top = motionMaster->top();
+        if (!top)
+            continue;
+
+        MovementGeneratorType const topType = top->GetMovementGeneratorType();
+        if (topType != RANDOM_MOTION_TYPE && unit->IsCreature())
+        {
+            if (MovementGenerator* idleGen = motionMaster->GetMotionSlot(MOTION_SLOT_IDLE))
+            {
+                if (idleGen->GetMovementGeneratorType() == RANDOM_MOTION_TYPE)
+                {
+                    auto* randomGen = static_cast<RandomMovementGenerator<Creature>*>(idleGen);
+                    if (randomGen->GetPendingPathRequestId() == res->RequestId)
+                    {
+                        randomGen->ClearPendingPathRequestId();
+                        continue;
+                    }
+                }
+            }
+        }
+
+        switch (topType)
+        {
+            case CHASE_MOTION_TYPE:
+                if (Creature* creature = unit->ToCreature())
+                    static_cast<ChaseMovementGenerator<Creature>*>(top)->OnAsyncPathCompleted(creature, std::move(*res));
+                else if (Player* player = unit->ToPlayer())
+                    static_cast<ChaseMovementGenerator<Player>*>(top)->OnAsyncPathCompleted(player, std::move(*res));
+                break;
+            case FOLLOW_MOTION_TYPE:
+                if (Creature* creature = unit->ToCreature())
+                    static_cast<FollowMovementGenerator<Creature>*>(top)->OnAsyncPathCompleted(creature, std::move(*res));
+                else if (Player* player = unit->ToPlayer())
+                    static_cast<FollowMovementGenerator<Player>*>(top)->OnAsyncPathCompleted(player, std::move(*res));
+                break;
+            case RANDOM_MOTION_TYPE:
+                if (Creature* creature = unit->ToCreature())
+                    static_cast<RandomMovementGenerator<Creature>*>(top)->OnAsyncPathCompleted(creature, std::move(*res));
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+uint16 Map::ComputeHotEntityFlags(WorldObject const* obj)
+{
+    if (!obj)
+        return HOT_IS_NEVER_VISIBLE;
+
+    uint16 flags = HOT_FLAG_NONE;
+
+    if (obj->m_stealth.GetFlags() != 0)
+        flags |= HOT_HAS_STEALTH;
+
+    if (obj->m_invisibility.GetFlags() != 0)
+        flags |= HOT_HAS_INVIS;
+
+    if (obj->m_serverSideVisibility.GetValue(SERVERSIDE_VISIBILITY_GM) != 0)
+        flags |= HOT_HAS_GM_VIS;
+
+    if ((obj->m_serverSideVisibility.GetValue(SERVERSIDE_VISIBILITY_GHOST) & GHOST_VISIBILITY_ALIVE) == 0)
+        flags |= HOT_GHOST_ONLY;
+
+    if (obj->IsNeverVisible())
+        flags |= HOT_IS_NEVER_VISIBLE;
+
+    if (obj->IsInvisibleDueToDespawn())
+        flags |= HOT_IS_DESPAWNED;
+
+    if (obj->IsInWintergrasp())
+        flags |= HOT_IN_WINTERGRASP;
+
+    if (obj->IsVisibilityOverridden())
+        flags |= HOT_VIS_OVERRIDDEN;
+
+    if (obj->IsZoneWideVisible())
+        flags |= HOT_INFINITE_VIS;
+
+    if (Creature const* creature = obj->ToCreature())
+    {
+        if (!creature->IsAlive())
+            flags |= HOT_HAS_CUSTOM_CANBESEEN;
+
+        if (sConditionMgr->HasObjectVisibilityConditions(creature->GetEntry(), false))
+            flags |= HOT_HAS_VIS_CONDITIONS;
+
+        if (creature->GetScriptId() != 0)
+            flags |= HOT_HAS_CUSTOM_CANBESEEN;
+
+        if (TempSummon const* tempSummon = creature->ToTempSummon())
+            if (tempSummon->IsVisibleBySummonerOnly())
+                flags |= HOT_SUMMONER_ONLY;
+    }
+    else if (GameObject const* go = obj->ToGameObject())
+    {
+        if (sConditionMgr->HasObjectVisibilityConditions(go->GetEntry(), true))
+            flags |= HOT_HAS_VIS_CONDITIONS;
+
+        if (go->GetScriptId() != 0)
+            flags |= HOT_HAS_CUSTOM_CANBESEEN;
+
+        if (go->IsTransport() || go->IsDestructibleBuilding() || go->GetOwnerGUID())
+            flags |= HOT_IS_ALWAYS_VISIBLE;
+    }
+
+    if (Unit const* unit = obj->ToUnit())
+    {
+        if (unit->GetVehicleBase() != nullptr)
+            flags |= HOT_HAS_VEHICLE_BASE;
+
+        if (unit->GetCharmerOrOwnerGUID())
+            flags |= HOT_IS_ALWAYS_VISIBLE;
+
+        if (unit->IsPet() && unit->GetOwnerGUID() && unit->FindMap() && unit->FindMap()->IsBattleArena())
+            flags |= HOT_IS_ARENA_PET;
+    }
+
+    if (Player const* player = obj->ToPlayer())
+    {
+        if (player->IsSpectator() && player->FindMap() && player->FindMap()->IsBattleArena())
+            flags |= HOT_IS_SPECTATOR;
+    }
+
+    return flags;
+}
+
+HotObserverContext Map::BuildHotObserverContext(Player const* observer) const
+{
+    HotObserverContext ctx;
+    if (!observer)
+    {
+        ctx.IsNormalObserver = false;
+        return ctx;
+    }
+
+    Position const& sightPos = observer->GetSightPosition();
+    ctx.SightX = sightPos.GetPositionX();
+    ctx.SightY = sightPos.GetPositionY();
+    ctx.SightZ = sightPos.GetPositionZ();
+    ctx.SightRange = GetVisibilityRange();
+    ctx.WintergraspSightRange = VISIBILITY_DIST_WINTERGRASP;
+    ctx.PhaseMask = observer->GetPhaseMask();
+    ctx.ServerVisDetectMask = observer->m_serverSideVisibilityDetect.GetValue(SERVERSIDE_VISIBILITY_GHOST);
+    ctx.ObserverRawGuid = observer->GetGUID().GetRawValue();
+    ctx.IsCombinedPhase = observer->m_useCombinedPhases;
+    ctx.ObserverInWintergrasp = observer->IsInWintergrasp();
+
+    ctx.IsNormalObserver =
+        observer->IsInWorld() &&
+        observer->IsAlive() &&
+        ((ctx.ServerVisDetectMask & GHOST_VISIBILITY_ALIVE) != 0) &&
+        observer->m_serverSideVisibilityDetect.GetValue(SERVERSIDE_VISIBILITY_GM) == 0 &&
+        observer->m_serverSideVisibility.GetValue(SERVERSIDE_VISIBILITY_GM) == 0 &&
+        !observer->IsSpectator() &&
+        !observer->GetCharmerOrOwnerGUID() &&
+        observer->m_mover == observer &&
+        observer->m_seer == observer &&
+        !observer->GetGuidValue(PLAYER_FARSIGHT) &&
+        !observer->GetCinematicMgr().IsOnCinematic() &&
+        !observer->GetFarSightDistance() &&
+        observer->m_invisibility.GetFlags() == 0;
+
+    return ctx;
+}
+
+void Map::RegisterSpatialEntity(WorldObject* obj)
+{
+    if (!obj)
+        return;
+
+    if (obj->IsGameObject() && obj->ToGameObject()->IsTransport())
+        return;
+
+    if (obj->GetSpatialSlot() != ZoneHotEntityTable::INVALID_SLOT)
+    {
+        UpdateSpatialEntityPosition(obj);
+        RefreshSpatialEntityFlags(obj);
+        return;
+    }
+
+    CellCoord const cellCoord = Acore::ComputeCellCoord(obj->GetPositionX(), obj->GetPositionY());
+    int32 vehicleBaseSlot = ZoneHotEntityTable::NO_VEHICLE_BASE;
+    if (Unit const* unit = obj->ToUnit())
+        if (Unit const* base = unit->GetVehicleBase())
+            if (base->GetSpatialSlot() != ZoneHotEntityTable::INVALID_SLOT && base->GetSpatialSlot() < _hotEntityTable.Size())
+                vehicleBaseSlot = static_cast<int32>(base->GetSpatialSlot());
+
+    ZoneHotEntityInit init;
+    init.PosX = obj->GetPositionX();
+    init.PosY = obj->GetPositionY();
+    init.PosZ = obj->GetPositionZ();
+    init.Orientation = obj->GetOrientation();
+    init.ObjectSize = obj->GetObjectSize();
+    init.CellId = cellCoord.IsCoordValid() ? cellCoord.GetId() : 0u;
+    init.ZoneId = obj->GetCachedZoneId();
+    init.PhaseMask = obj->GetPhaseMask();
+    init.VisFlags = VIS_FLAG_NONE;
+    init.StealthInvisBits = obj->m_stealth.GetFlags() | (obj->m_invisibility.GetFlags() << 16);
+    init.ServerVisMask = obj->m_serverSideVisibility.GetValue(SERVERSIDE_VISIBILITY_GHOST);
+    init.VehicleBaseSlot = vehicleBaseSlot;
+    init.RawGuid = obj->GetGUID().GetRawValue();
+    init.TypeId = static_cast<uint8>(obj->GetTypeId());
+    init.HotFlags = ComputeHotEntityFlags(obj);
+    init.ColdPtr = obj;
+
+    if (init.ObjectSize > _maxEntityExtent)
+        _maxEntityExtent = init.ObjectSize;
+
+    uint32 const slot = _hotEntityTable.AddEntity(init);
+    obj->SetSpatialSlot(slot);
+    _spatialHash.Insert(slot, init.PosX, init.PosY, obj->IsPlayer());
+    ++_spatialMutationEpoch;
+}
+
+void Map::UnregisterSpatialEntity(WorldObject* obj)
+{
+    if (!obj)
+        return;
+
+    uint32 const slot = obj->GetSpatialSlot();
+    if (slot == ZoneHotEntityTable::INVALID_SLOT || slot >= _hotEntityTable.Size())
+    {
+        obj->SetSpatialSlot(ZoneHotEntityTable::INVALID_SLOT);
+        return;
+    }
+
+    float const oldX = _hotEntityTable.PosX()[slot];
+    float const oldY = _hotEntityTable.PosY()[slot];
+    bool const isPlayer = (_hotEntityTable.TypeId()[slot] == TYPEID_PLAYER);
+
+    _spatialHash.Remove(slot, oldX, oldY, isPlayer);
+    HotEntitySwapResult const swap = _hotEntityTable.RemoveEntity(slot);
+    obj->SetSpatialSlot(ZoneHotEntityTable::INVALID_SLOT);
+
+    if (swap.WasSwapped && swap.MovedObject)
+    {
+        swap.MovedObject->SetSpatialSlot(swap.NewSlot);
+        _spatialHash.UpdateSlotIndex(
+            swap.OldSlot,
+            swap.NewSlot,
+            _hotEntityTable.PosX()[swap.NewSlot],
+            _hotEntityTable.PosY()[swap.NewSlot],
+            _hotEntityTable.TypeId()[swap.NewSlot] == TYPEID_PLAYER);
+    }
+
+    ++_spatialMutationEpoch;
+}
+
+void Map::UpdateSpatialEntityPosition(WorldObject* obj)
+{
+    if (!obj)
+        return;
+
+    uint32 const slot = obj->GetSpatialSlot();
+    if (slot == ZoneHotEntityTable::INVALID_SLOT || slot >= _hotEntityTable.Size())
+        return;
+
+    float const oldX = _hotEntityTable.PosX()[slot];
+    float const oldY = _hotEntityTable.PosY()[slot];
+    float const newX = obj->GetPositionX();
+    float const newY = obj->GetPositionY();
+    float const newZ = obj->GetPositionZ();
+    float const newO = obj->GetOrientation();
+    bool const isPlayer = (_hotEntityTable.TypeId()[slot] == TYPEID_PLAYER);
+
+    _spatialHash.Move(slot, oldX, oldY, newX, newY, isPlayer);
+    _hotEntityTable.UpdatePosition(slot, newX, newY, newZ, newO);
+
+    if (obj->IsInWintergrasp())
+        _hotEntityTable.AddHotFlag(slot, HOT_IN_WINTERGRASP);
+    else
+        _hotEntityTable.RemoveHotFlag(slot, HOT_IN_WINTERGRASP);
+}
+
+void Map::RefreshSpatialEntityFlags(WorldObject* obj)
+{
+    if (!obj)
+        return;
+
+    uint32 const slot = obj->GetSpatialSlot();
+    if (slot == ZoneHotEntityTable::INVALID_SLOT || slot >= _hotEntityTable.Size())
+        return;
+
+    _hotEntityTable.SetHotFlags(slot, ComputeHotEntityFlags(obj));
+    _hotEntityTable.SetPhaseMask(slot, obj->GetPhaseMask());
+    _hotEntityTable.SetZoneId(slot, obj->GetCachedZoneId());
+    float const objectSize = obj->GetObjectSize();
+    _hotEntityTable.SetObjectSize(slot, objectSize);
+    if (objectSize > _maxEntityExtent)
+        _maxEntityExtent = objectSize;
+    _hotEntityTable.SetStealthInvisBits(slot, obj->m_stealth.GetFlags() | (obj->m_invisibility.GetFlags() << 16));
+    _hotEntityTable.SetServerVisMask(slot, obj->m_serverSideVisibility.GetValue(SERVERSIDE_VISIBILITY_GHOST));
+
+    int32 baseSlot = ZoneHotEntityTable::NO_VEHICLE_BASE;
+    if (Unit const* unit = obj->ToUnit())
+        if (Unit const* base = unit->GetVehicleBase())
+            if (base->GetSpatialSlot() != ZoneHotEntityTable::INVALID_SLOT && base->GetSpatialSlot() < _hotEntityTable.Size())
+                baseSlot = static_cast<int32>(base->GetSpatialSlot());
+
+    if (_hotEntityTable.VehicleBaseSlot()[slot] != baseSlot)
+        _hotEntityTable.SetVehicleBaseSlot(slot, baseSlot);
+}
+
+WorldObject* Map::FindSpatialObjectByGuid(ObjectGuid guid, uint8 typeId)
+{
+    switch (typeId)
+    {
+        case TYPEID_PLAYER:
+        {
+            Player* player = ObjectAccessor::FindPlayer(guid);
+            return (player && player->FindMap() == this) ? player : nullptr;
+        }
+        case TYPEID_UNIT:
+            return GetCreature(guid);
+        case TYPEID_GAMEOBJECT:
+            return GetGameObject(guid);
+        case TYPEID_DYNAMICOBJECT:
+            return GetDynamicObject(guid);
+        case TYPEID_CORPSE:
+            return GetCorpse(guid);
+        default:
+            return nullptr;
+    }
+}
+
+namespace
+{
+    struct VisibilityCandidate
+    {
+        ObjectGuid Guid;
+        WorldObject* Ptr{ nullptr };
+        uint8 TypeId{ TYPEID_OBJECT };
+        bool QuickAccepted{ false };
+        bool IsVehicleBase{ false };
+    };
+
+    struct ObserverEntry
+    {
+        ObjectGuid Guid;
+        WorldObject* Ptr{ nullptr };
+        uint8 TypeId{ TYPEID_OBJECT };
+    };
+
+    struct PlayerEntry
+    {
+        ObjectGuid Guid;
+        Player* Ptr{ nullptr };
+    };
+
+    template <typename T>
+    class ScopedScratchVector
+    {
+    public:
+        ScopedScratchVector()
+        {
+            Pool& pool = GetPool();
+            if (pool.Depth >= pool.Buffers.size())
+                pool.Buffers.emplace_back();
+
+            _vec = &pool.Buffers[pool.Depth++];
+            _vec->clear();
+        }
+
+        ~ScopedScratchVector()
+        {
+            _vec->clear();
+            --GetPool().Depth;
+        }
+
+        ScopedScratchVector(ScopedScratchVector const&) = delete;
+        ScopedScratchVector& operator=(ScopedScratchVector const&) = delete;
+
+        std::vector<T>& Get() { return *_vec; }
+
+    private:
+        struct Pool
+        {
+            std::deque<std::vector<T>> Buffers;
+            std::size_t Depth{ 0 };
+        };
+
+        static Pool& GetPool()
+        {
+            thread_local Pool s_pool;
+            return s_pool;
+        }
+
+        std::vector<T>* _vec{ nullptr };
+    };
+}
+
+void Map::VisitVisibleObjectsForPlayer(Player& player, Position const& center, float radius, bool gobjOnly,
+    bool notifyOtherPlayers, Acore::VisibleNotifier& notifier)
+{
+    if (_spatialHash.Empty())
+        return;
+
+    RefreshSpatialEntityFlags(&player);
+    HotObserverContext const observer = BuildHotObserverContext(&player);
+    float const baseRange = observer.ObserverInWintergrasp ? observer.WintergraspSightRange : observer.SightRange;
+    float const queryRadius = std::max(radius, baseRange) + _maxEntityExtent;
+
+    ScopedScratchVector<VisibilityCandidate> candidatesGuard;
+    ScopedScratchVector<VisibilityCandidate> vehiclePassengersGuard;
+    std::vector<VisibilityCandidate>& candidates = candidatesGuard.Get();
+    std::vector<VisibilityCandidate>& vehiclePassengers = vehiclePassengersGuard.Get();
+
+    auto const& rawGuids = _hotEntityTable.RawGuid();
+    auto const& typeIds = _hotEntityTable.TypeId();
+    auto const& hotFlags = _hotEntityTable.HotFlags();
+    auto const& visFlags = _hotEntityTable.VisFlags();
+    auto const& vehicleBaseSlots = _hotEntityTable.VehicleBaseSlot();
+    auto const& coldPtrs = _hotEntityTable.ColdPtr();
+    std::size_t const tableSize = _hotEntityTable.Size();
+
+    _spatialHash.QueryRadius(center.GetPositionX(), center.GetPositionY(), queryRadius, false,
+        [&](uint32 slot)
+        {
+            if (slot >= tableSize)
+                return;
+
+            uint8 const typeId = typeIds[slot];
+            if (gobjOnly && typeId != TYPEID_GAMEOBJECT)
+                return;
+
+            uint64 const rawGuid = rawGuids[slot];
+            if (rawGuid == observer.ObserverRawGuid)
+                return;
+
+            bool const isPassenger = ((hotFlags[slot] & HOT_HAS_VEHICLE_BASE) != 0) ||
+                                     (vehicleBaseSlots[slot] != ZoneHotEntityTable::NO_VEHICLE_BASE);
+            bool const isPlayer = (typeId == TYPEID_PLAYER);
+            ObjectGuid const guid(rawGuid);
+            bool const haveAtClient = player.HaveAtClient(guid);
+
+            if (!isPassenger)
+            {
+                if (_hotEntityTable.CanQuickReject(slot, observer))
+                {
+                    if (!haveAtClient)
+                    {
+                        if (notifyOtherPlayers && isPlayer)
+                            candidates.push_back({ guid, coldPtrs[slot], typeId, false, false });
+
+                        return;
+                    }
+                }
+                else if (_hotEntityTable.CanQuickAccept(slot, observer))
+                {
+                    if (haveAtClient)
+                    {
+                        WorldObject* obj = coldPtrs[slot];
+                        if (!isPlayer && obj)
+                            AddObjectToPendingUpdateList(obj);
+
+                        if (notifyOtherPlayers && isPlayer)
+                            candidates.push_back({ guid, obj, typeId, true, false });
+
+                        return;
+                    }
+
+                    candidates.push_back({ guid, coldPtrs[slot], typeId, true, false });
+                    return;
+                }
+
+                candidates.push_back({ guid, coldPtrs[slot], typeId, false, false });
+            }
+            else
+            {
+                if (_hotEntityTable.CanQuickReject(slot, observer) && !haveAtClient && !(notifyOtherPlayers && isPlayer))
+                    return;
+
+                bool const isBase = (visFlags[slot] & VIS_FLAG_IS_VEHICLE_BASE) != 0;
+                vehiclePassengers.push_back({ guid, coldPtrs[slot], typeId, false, isBase });
+            }
+        });
+
+    uint64 const epoch = _spatialMutationEpoch;
+
+    auto processCandidate = [&](VisibilityCandidate const& cand)
+    {
+        bool const epochIntact = (_spatialMutationEpoch == epoch);
+        WorldObject* obj = epochIntact ? cand.Ptr : FindSpatialObjectByGuid(cand.Guid, cand.TypeId);
+        if (!obj || !obj->IsInWorld())
+            return;
+
+        if (cand.QuickAccepted && epochIntact)
+        {
+            if (!player.HaveAtClient(cand.Guid))
+            {
+                AddObjectToPendingUpdateList(obj);
+                obj->BuildCreateUpdateBlockForPlayer(&notifier.i_data, &player);
+                player.GetObjectVisibilityContainer().LinkWorldObjectVisibility(obj);
+                if (cand.TypeId == TYPEID_UNIT || cand.TypeId == TYPEID_PLAYER)
+                    notifier.i_visibleNow.push_back(obj->ToUnit());
+            }
+
+            if (notifyOtherPlayers && cand.TypeId == TYPEID_PLAYER)
+                obj->ToPlayer()->UpdateVisibilityOf(&player);
+
+            return;
+        }
+
+        switch (cand.TypeId)
+        {
+            case TYPEID_PLAYER:
+            {
+                Player* other = obj->ToPlayer();
+                player.UpdateVisibilityOf(other, notifier.i_data, notifier.i_visibleNow);
+                if (notifyOtherPlayers)
+                    other->UpdateVisibilityOf(&player);
+                break;
+            }
+            case TYPEID_UNIT:
+                player.UpdateVisibilityOf(obj->ToCreature(), notifier.i_data, notifier.i_visibleNow);
+                break;
+            case TYPEID_GAMEOBJECT:
+                player.UpdateVisibilityOf(obj->ToGameObject(), notifier.i_data, notifier.i_visibleNow);
+                break;
+            case TYPEID_DYNAMICOBJECT:
+                player.UpdateVisibilityOf(obj->ToDynObject(), notifier.i_data, notifier.i_visibleNow);
+                break;
+            case TYPEID_CORPSE:
+                player.UpdateVisibilityOf(obj->ToCorpse(), notifier.i_data, notifier.i_visibleNow);
+                break;
+            default:
+                break;
+        }
+    };
+
+    // Phase 1: non-passengers (including all non-passenger vehicle bases)
+    for (VisibilityCandidate const& cand : candidates)
+        processCandidate(cand);
+
+    // Phase 2: vehicle passengers (vehicle bases first to preserve HaveAtClient(vehicleBase))
+    if (!vehiclePassengers.empty())
+    {
+        for (VisibilityCandidate const& cand : vehiclePassengers)
+            if (cand.IsVehicleBase)
+                processCandidate(cand);
+
+        for (VisibilityCandidate const& cand : vehiclePassengers)
+            if (!cand.IsVehicleBase)
+                processCandidate(cand);
+    }
+}
+
+void Map::VisitVisibleChangesAround(WorldObject& obj, float radius, Acore::VisibleChangesNotifier& notifier)
+{
+    if (_spatialHash.Empty())
+        return;
+
+    ScopedScratchVector<ObserverEntry> observersGuard;
+    std::vector<ObserverEntry>& observers = observersGuard.Get();
+    auto const& rawGuids = _hotEntityTable.RawGuid();
+    auto const& typeIds = _hotEntityTable.TypeId();
+    auto const& coldPtrs = _hotEntityTable.ColdPtr();
+    std::size_t const tableSize = _hotEntityTable.Size();
+
+    _spatialHash.QueryRadius(obj.GetPositionX(), obj.GetPositionY(), radius + obj.GetCombatReach() + 32.0f, false,
+        [&](uint32 slot)
+        {
+            if (slot >= tableSize)
+                return;
+
+            uint8 const typeId = typeIds[slot];
+            if (typeId != TYPEID_PLAYER && typeId != TYPEID_UNIT && typeId != TYPEID_DYNAMICOBJECT)
+                return;
+
+            WorldObject* ptr = coldPtrs[slot];
+            if (!ptr || ptr == &obj)
+                return;
+
+            if (typeId == TYPEID_UNIT && !ptr->ToCreature()->HasSharedVision())
+                return;
+
+            if (typeId == TYPEID_DYNAMICOBJECT && !ptr->ToDynObject()->GetCasterGUID().IsPlayer())
+                return;
+
+            observers.push_back({ ObjectGuid(rawGuids[slot]), ptr, typeId });
+        });
+
+    uint64 const epoch = _spatialMutationEpoch;
+    for (ObserverEntry const& entry : observers)
+    {
+        WorldObject* ptr = (_spatialMutationEpoch == epoch) ? entry.Ptr : FindSpatialObjectByGuid(entry.Guid, entry.TypeId);
+        if (!ptr || !ptr->IsInWorld())
+            continue;
+
+        switch (entry.TypeId)
+        {
+            case TYPEID_PLAYER:
+                notifier.VisitPlayer(ptr->ToPlayer());
+                break;
+            case TYPEID_UNIT:
+                notifier.VisitCreature(ptr->ToCreature());
+                break;
+            case TYPEID_DYNAMICOBJECT:
+                notifier.VisitDynamicObject(ptr->ToDynObject());
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+void Map::VisitCreatureRelocationPlayers(Creature& creature, float radius, Acore::CreatureRelocationNotifier& notifier)
+{
+    if (_spatialHash.Empty())
+        return;
+
+    ScopedScratchVector<PlayerEntry> playersGuard;
+    std::vector<PlayerEntry>& players = playersGuard.Get();
+    auto const& rawGuids = _hotEntityTable.RawGuid();
+    auto const& coldPtrs = _hotEntityTable.ColdPtr();
+    std::size_t const tableSize = _hotEntityTable.Size();
+
+    _spatialHash.QueryRadius(creature.GetPositionX(), creature.GetPositionY(), radius + creature.GetCombatReach() + 32.0f, true,
+        [&](uint32 slot)
+        {
+            if (slot >= tableSize)
+                return;
+
+            if (WorldObject* ptr = coldPtrs[slot])
+                if (Player* player = ptr->ToPlayer())
+                    players.push_back({ ObjectGuid(rawGuids[slot]), player });
+        });
+
+    uint64 const epoch = _spatialMutationEpoch;
+    for (PlayerEntry const& entry : players)
+    {
+        Player* player = (_spatialMutationEpoch == epoch) ? entry.Ptr : ObjectAccessor::FindPlayer(entry.Guid);
+        if (!player || !player->IsInWorld() || player->FindMap() != this)
+            continue;
+
+        notifier.VisitPlayer(player);
     }
 }
 
@@ -1810,6 +2741,8 @@ uint32 Map::ApplyDynamicModeRespawnScaling(WorldObject const* obj, uint32 respaw
 
 void Map::DelayedUpdate(const uint32 t_diff)
 {
+    ScopedStageTimer delayedTimer(_tickProfile, TickStage::MapDelayedUpdate, IsTickProfilerEnabled());
+
     for (_transportsUpdateIter = _transports.begin(); _transportsUpdateIter != _transports.end();)
     {
         Transport* transport = *_transportsUpdateIter;

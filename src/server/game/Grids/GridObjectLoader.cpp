@@ -20,9 +20,11 @@
 #include "Corpse.h"
 #include "Creature.h"
 #include "DynamicObject.h"
+#include "GameEventMgr.h"
 #include "GameObject.h"
 #include "GridNotifiers.h"
 #include "ObjectMgr.h"
+#include "OutdoorPvP.h"
 #include "PoolMgr.h"
 #include "Transport.h"
 #include "Vehicle.h"
@@ -41,6 +43,9 @@ void GridObjectLoader::LoadCreatures(CellGuidSet const& guid_set, Map* map)
 {
     for (ObjectGuid::LowType const& guid : guid_set)
     {
+        if (OutdoorPvP::IsGridCreatureSuppressed(guid))
+            continue;
+
         // Skip spawns whose spawn group is not active on this map
         CreatureData const* cData = sObjectMgr->GetCreatureData(guid);
         if (cData && !map->IsSpawnGroupActive(cData->spawnGroupId))
@@ -118,6 +123,24 @@ void GridObjectLoader::LoadAllCellsInGrid()
     CellObjectGuids const& cell_guids = sObjectMgr->GetGridObjectGuids(_map->GetId(), _map->GetSpawnMode(), _grid.GetId());
     LoadGameObjects(cell_guids.gameobjects, _map);
     LoadCreatures(cell_guids.creatures, _map);
+
+    CellGuidSet eventCreatures;
+    CellGuidSet eventGameObjects;
+    sGameEventMgr->GetActiveEventGridSpawns(_map->GetId(), _map->GetSpawnMode(), _grid.GetId(), eventCreatures, eventGameObjects);
+    if (!eventGameObjects.empty())
+        LoadGameObjects(eventGameObjects, _map);
+
+    if (!eventCreatures.empty())
+        LoadCreatures(eventCreatures, _map);
+
+    CellGuidSet dynamicCreatures;
+    CellGuidSet dynamicGameObjects;
+    OutdoorPvP::GetDynamicGridSpawns(_map->GetId(), _map->GetSpawnMode(), _grid.GetId(), dynamicCreatures, dynamicGameObjects);
+    if (!dynamicGameObjects.empty())
+        LoadGameObjects(dynamicGameObjects, _map);
+
+    if (!dynamicCreatures.empty())
+        LoadCreatures(dynamicCreatures, _map);
 
     if (std::unordered_set<Corpse*> const* corpses = _map->GetCorpsesInGrid(_grid.GetId()))
     {

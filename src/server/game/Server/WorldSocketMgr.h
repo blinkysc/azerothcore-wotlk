@@ -23,7 +23,9 @@
 #ifndef __WORLDSOCKETMGR_H
 #define __WORLDSOCKETMGR_H
 
+#include "PacketBatcher.h"
 #include "SocketMgr.h"
+#include <atomic>
 #include <cstddef>
 
 class WorldSocket;
@@ -49,6 +51,8 @@ public:
     [[nodiscard]] std::size_t GetMaxRecvQueueBytes() const { return _maxRecvQueueBytes; }
     [[nodiscard]] std::size_t GetMaxSendQueueBytes() const { return _maxSendQueueBytes; }
     [[nodiscard]] uint32 GetPreAuthTimeout() const { return _preAuthTimeout; }
+    [[nodiscard]] PacketBatcherConfig GetBatcherConfig() const noexcept;
+    void ReloadBatcherConfig(int compressionLevel);
 
 protected:
     WorldSocketMgr();
@@ -68,6 +72,10 @@ private:
     std::size_t _maxSendQueueBytes;
     uint32 _preAuthTimeout;
     bool _tcpNoDelay;
+    std::atomic<bool> _batchingEnabled{true};
+    std::atomic<uint32> _movesCompressThreshold{300};
+    std::atomic<uint32> _updateObjectCompressThreshold{100};
+    std::atomic<int> _compressionLevel{1};
 };
 
 #define sWorldSocketMgr WorldSocketMgr::Instance()

@@ -104,6 +104,12 @@ void ScriptMgr::OnPatchValuesUpdate(Unit const* unit, ByteBuffer& valuesUpdateBu
     CALL_ENABLED_HOOKS(UnitScript, UNITHOOK_ON_PATCH_VALUES_UPDATE, script->OnPatchValuesUpdate(unit, valuesUpdateBuf, posPointers, target));
 }
 
+bool ScriptMgr::HasUnitValuesUpdateHooks() const
+{
+    return !ScriptRegistry<UnitScript>::EnabledHooks[UNITHOOK_ON_PATCH_VALUES_UPDATE].empty() ||
+        !ScriptRegistry<UnitScript>::EnabledHooks[UNITHOOK_SHOULD_TRACK_VALUES_UPDATE_POS_BY_INDEX].empty();
+}
+
 void ScriptMgr::OnUnitUpdate(Unit* unit, uint32 diff)
 {
     CALL_ENABLED_HOOKS(UnitScript, UNITHOOK_ON_UNIT_UPDATE, script->OnUnitUpdate(unit, diff));

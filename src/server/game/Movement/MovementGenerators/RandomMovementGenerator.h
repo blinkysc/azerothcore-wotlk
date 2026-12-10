@@ -22,6 +22,8 @@
 #include "PathGenerator.h"
 #include "Timer.h"
 
+struct AsyncPathResult;
+
 #define RANDOM_POINTS_NUMBER        12
 #define RANDOM_LINKS_COUNT          7
 #define MIN_WANDER_DISTANCE_GROUND  1.0f
@@ -51,6 +53,9 @@ public:
     ~RandomMovementGenerator();
 
     void _setRandomLocation(T*);
+    void OnAsyncPathCompleted(T*, AsyncPathResult&&);
+    [[nodiscard]] uint64 GetPendingPathRequestId() const { return _pendingPathRequestId; }
+    void ClearPendingPathRequestId() { _pendingPathRequestId = 0; }
     void DoInitialize(T*);
     void DoFinalize(T*);
     void DoReset(T*);
@@ -59,6 +64,18 @@ public:
     MovementGeneratorType GetMovementGeneratorType() { return RANDOM_MOTION_TYPE; }
 
 private:
+    struct PendingRandomPath
+    {
+        float DestX{ 0.0f };
+        float DestY{ 0.0f };
+        float DestZ{ 0.0f };
+        uint8 SourcePoint{ RANDOM_POINTS_NUMBER };
+        uint8 TargetPoint{ RANDOM_POINTS_NUMBER };
+        uint16 PathIdx{ 0 };
+    };
+
+    void LaunchPath(T* owner, uint8 newPoint, uint16 pathIdx, Movement::PointsArray const& finalPath);
+
     TimeTrackerSmall _nextMoveTime;
     uint8 _moveCount;
     float _wanderDistance;
@@ -68,5 +85,7 @@ private:
     uint8 _currentPoint;
     std::map<uint16, Movement::PointsArray> _preComputedPaths;
     Position _initialPosition, _currDestPosition;
+    uint64 _pendingPathRequestId{ 0 };
+    PendingRandomPath _pendingPath;
 };
 #endif

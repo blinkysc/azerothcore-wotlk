@@ -18,6 +18,7 @@
 #include "GameObject.h"
 #include "AccountMgr.h"
 #include "BattlegroundAV.h"
+#include "ByteConverter.h"
 #include "CellImpl.h"
 #include "CreatureAISelector.h"
 #include "DisableMgr.h"
@@ -40,9 +41,17 @@
 #include <G3D/Box.h>
 #include <G3D/CoordinateFrame.h>
 #include <G3D/Quat.h>
+#include <array>
+#include <cstring>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
 
 namespace
 {
+    std::shared_mutex _runtimeArtKitOverrideMutex;
+    std::unordered_map<ObjectGuid::LowType, uint8> _runtimeArtKitOverrides;
+
     // The nearest of a summoned trap's targets: those its spell may hit, in line of sight from the trap at its
     // owner's height, so the trap is never triggered through a wall. Distance is 3D, so a unit on the floor
     // above or below is not standing on the trap.
@@ -558,7 +567,7 @@ bool GameObject::Create(ObjectGuid::LowType guidlow, uint32 name_id, Map* map, u
         SetGoState(go_state);
     }
 
-    SetGoArtKit(artKit);
+    SetByteValue(GAMEOBJECT_BYTES_1, 2, artKit);
 
     SetDisplayId(goinfo->displayId);
 
@@ -900,6 +909,10 @@ void GameObject::Update(uint32 diff)
                             return;
                         }
 
+                        if (IsInWorld())
+                            if (Map* map = FindMap())
+                                map->RefreshSpatialEntityFlags(this);
+
                         // Xinef: Call AI Reset (required for example in SmartAI to clear one time events)
                         if (AI())
                             AI()->Reset();
@@ -1144,6 +1157,10 @@ void GameObject::Update(uint32 diff)
                 if (!m_spawnedByDefault)
                 {
                     m_respawnTime = 0;
+                    if (IsInWorld())
+                        if (Map* map = FindMap())
+                            map->RefreshSpatialEntityFlags(this);
+
                     DestroyForVisiblePlayers(); // xinef: old UpdateObjectVisibility();
                     return;
                 }
@@ -1154,6 +1171,10 @@ void GameObject::Update(uint32 diff)
                 // if option not set then object will be saved at grid unload
                 if (GetMap()->IsDungeon())
                     SaveRespawnTime();
+
+                if (IsInWorld())
+                    if (Map* map = FindMap())
+                        map->RefreshSpatialEntityFlags(this);
 
                 DestroyForVisiblePlayers(); // xinef: old UpdateObjectVisibility();
                 break;
@@ -1281,6 +1302,12 @@ void GameObject::GetFishLoot(Loot* fishLoot, Player* lootOwner, bool junk /*= fa
 
 void GameObject::SaveToDB(bool saveAddon /*= false*/)
 {
+    if (sObjectMgr->IsSealed())
+    {
+        LOG_WARN("entities.gameobject", "Cannot save GameObject {} to DB while ObjectMgr is sealed", GetGUID().ToString());
+        return;
+    }
+
     // this should only be used when the gameobject has already been loaded
     // preferably after adding to map, because mapid may not be valid otherwise
     GameObjectData const* data = sObjectMgr->GetGameObjectData(m_spawnId);
@@ -1295,6 +1322,12 @@ void GameObject::SaveToDB(bool saveAddon /*= false*/)
 
 void GameObject::SaveToDB(uint32 mapid, uint8 spawnMask, uint32 phaseMask, bool saveAddon /*= false*/)
 {
+    if (sObjectMgr->IsSealed())
+    {
+        LOG_WARN("entities.gameobject", "Cannot save GameObject {} to DB while ObjectMgr is sealed", GetGUID().ToString());
+        return;
+    }
+
     GameObjectTemplate const* goI = GetGOInfo();
 
     if (!goI)
@@ -1380,7 +1413,8 @@ bool GameObject::LoadGameObjectFromDB(ObjectGuid::LowType spawnId, Map* map, boo
 
     uint32 animprogress = data->animprogress;
     GOState go_state = data->go_state;
-    uint32 artKit = data->artKit;
+    uint8 artKit = data->artKit;
+    TryGetRuntimeArtKitOverride(spawnId, artKit);
 
     m_goData = data;
     m_spawnId = spawnId;
@@ -1431,6 +1465,13 @@ bool GameObject::LoadGameObjectFromDB(ObjectGuid::LowType spawnId, Map* map, boo
 
 void GameObject::DeleteFromDB()
 {
+    if (sObjectMgr->IsSealed())
+    {
+        LOG_ERROR("entities.gameobject", "Cannot delete GameObject from DB while ObjectMgr is sealed");
+        return;
+    }
+
+    ClearRuntimeArtKitOverride(m_spawnId);
     GetMap()->RemoveGORespawnTime(m_spawnId);
     sObjectMgr->DeleteGOData(m_spawnId);
 
@@ -1549,6 +1590,7 @@ void GameObject::SetRespawnTime(int32 respawn)
 {
     m_respawnTime = respawn > 0 ? GameTime::GetGameTime().count() + respawn : 0;
     SetRespawnDelay(respawn);
+
     if (respawn && !m_spawnedByDefault)
     {
         UpdateObjectVisibility(true);
@@ -1558,6 +1600,17 @@ void GameObject::SetRespawnTime(int32 respawn)
 void GameObject::SetRespawnDelay(int32 respawn)
 {
     m_respawnDelayTime = respawn > 0 ? respawn : 0;
+    if (IsInWorld())
+        if (Map* map = FindMap())
+            map->RefreshSpatialEntityFlags(this);
+}
+
+void GameObject::SetSpawnedByDefault(bool b)
+{
+    m_spawnedByDefault = b;
+    if (IsInWorld())
+        if (Map* map = FindMap())
+            map->RefreshSpatialEntityFlags(this);
 }
 
 void GameObject::Respawn()
@@ -1566,6 +1619,9 @@ void GameObject::Respawn()
     {
         m_respawnTime = GameTime::GetGameTime().count();
         GetMap()->RemoveGORespawnTime(m_spawnId);
+        if (IsInWorld())
+            if (Map* map = FindMap())
+                map->RefreshSpatialEntityFlags(this);
     }
 }
 
@@ -1709,27 +1765,56 @@ void GameObject::UseDoorOrButton(uint32 time_to_restore, bool alternative /* = f
     m_cooldownTime = GameTime::GetGameTimeMS().count() + time_to_restore;
 }
 
+void GameObject::SetRuntimeArtKitOverride(ObjectGuid::LowType spawnId, uint8 artkit)
+{
+    if (!spawnId)
+        return;
+
+    std::unique_lock<std::shared_mutex> lock(_runtimeArtKitOverrideMutex);
+    _runtimeArtKitOverrides[spawnId] = artkit;
+}
+
+bool GameObject::TryGetRuntimeArtKitOverride(ObjectGuid::LowType spawnId, uint8& artkit)
+{
+    if (!spawnId)
+        return false;
+
+    std::shared_lock<std::shared_mutex> lock(_runtimeArtKitOverrideMutex);
+    auto itr = _runtimeArtKitOverrides.find(spawnId);
+    if (itr == _runtimeArtKitOverrides.end())
+        return false;
+
+    artkit = itr->second;
+    return true;
+}
+
+void GameObject::ClearRuntimeArtKitOverride(ObjectGuid::LowType spawnId)
+{
+    if (!spawnId)
+        return;
+
+    std::unique_lock<std::shared_mutex> lock(_runtimeArtKitOverrideMutex);
+    _runtimeArtKitOverrides.erase(spawnId);
+}
+
 void GameObject::SetGoArtKit(uint8 kit)
 {
     SetByteValue(GAMEOBJECT_BYTES_1, 2, kit);
-    GameObjectData* data = const_cast<GameObjectData*>(sObjectMgr->GetGameObjectData(m_spawnId));
-    if (data)
-        data->artKit = kit;
+
+    if (m_spawnId)
+        SetRuntimeArtKitOverride(m_spawnId, kit);
 }
 
 void GameObject::SetGoArtKit(uint8 artkit, GameObject* go, ObjectGuid::LowType lowguid)
 {
-    GameObjectData const* data = nullptr;
     if (go)
     {
         go->SetGoArtKit(artkit);
-        data = go->GetGameObjectData();
+        if (lowguid && lowguid != go->GetSpawnId())
+            SetRuntimeArtKitOverride(lowguid, artkit);
     }
     else if (lowguid)
-        data = sObjectMgr->GetGameObjectData(lowguid);
-
-    if (data)
-        const_cast<GameObjectData*>(data)->artKit = artkit;
+        SetRuntimeArtKitOverride(lowguid, artkit);
 }
 
 void GameObject::SwitchDoorOrButton(bool activate, bool alternative /* = false */)
@@ -3039,104 +3124,210 @@ GameObject* GameObject::GetLinkedTrap()
     return ObjectAccessor::GetGameObject(*this, m_linkedTrap);
 }
 
+namespace
+{
+    struct GameObjectBroadcastSlot
+    {
+        static constexpr std::size_t MaxBufferSize = 1 + sizeof(UpdateMask::ClientUpdateMaskType) + GAMEOBJECT_END * sizeof(uint32);
+
+        GameObject const* ObjectPtr{nullptr};
+        ObjectGuid Guid;
+        uint32 VisibleFlag{0};
+        uint16 FieldNotifyFlags{0};
+        uint8 UpdateType{0};
+        bool ForcedFlags{false};
+        bool Valid{false};
+        int32 DynamicPos{-1};
+        int32 FlagsPos{-1};
+        bool NeedsFlagsPatch{false};
+
+        std::array<uint32, GAMEOBJECT_END> ValuesSnapshot{};
+        UpdateMask::ClientUpdateMaskType ChangesMaskWord{0};
+
+        std::array<uint8, MaxBufferSize> Buffer{};
+        std::size_t Size{0};
+    };
+
+    inline void WriteGameObjectUInt32LE(uint8* buf, std::size_t pos, uint32 val)
+    {
+        EndianConvert(val);
+        std::memcpy(buf + pos, &val, sizeof(uint32));
+    }
+}
+
 void GameObject::BuildValuesUpdate(uint8 updateType, ByteBuffer* data, Player* target)
 {
-    if (!target)
+    if (!target || !data)
         return;
 
-    bool forcedFlags = GetGoType() == GAMEOBJECT_TYPE_CHEST && GetGOInfo()->chest.groupLootRules && HasLootRecipient();
-    bool targetIsGM = target->IsGameMaster() && target->GetSession()->IsGMAccount();
+    ASSERT(m_valuesCount == GAMEOBJECT_END);
 
-    ByteBuffer fieldBuffer;
+    GameObjectTemplate const* goInfo = GetGOInfo();
+    bool const isGroupLootChest = GetGoType() == GAMEOBJECT_TYPE_CHEST && goInfo && goInfo->chest.groupLootRules;
+    bool const forcedFlags = isGroupLootChest && HasLootRecipient();
+    bool const targetIsGM = target->IsGameMaster() && target->GetSession() && target->GetSession()->IsGMAccount();
 
-    UpdateMask updateMask;
-    updateMask.SetCount(m_valuesCount);
-
-    uint32* flags = GameObjectUpdateFieldFlags;
     uint32 visibleFlag = UF_FLAG_PUBLIC;
     if (GetOwnerGUID() == target->GetGUID())
         visibleFlag |= UF_FLAG_OWNER;
 
-    for (uint16 index = 0; index < m_valuesCount; ++index)
+    thread_local std::array<GameObjectBroadcastSlot, 2> s_goValuesCache{};
+    GameObjectBroadcastSlot& slot = s_goValuesCache[(visibleFlag & UF_FLAG_OWNER) ? 1 : 0];
+    UpdateMask::ClientUpdateMaskType const maskWord = _changesMask.GetBlocks()[0];
+
+    bool const cacheHit = slot.Valid &&
+        slot.ObjectPtr == this &&
+        slot.Guid == GetGUID() &&
+        slot.UpdateType == updateType &&
+        slot.VisibleFlag == visibleFlag &&
+        slot.FieldNotifyFlags == _fieldNotifyFlags &&
+        slot.ForcedFlags == forcedFlags &&
+        slot.ChangesMaskWord == maskWord &&
+        std::memcmp(slot.ValuesSnapshot.data(), m_uint32Values, sizeof(uint32) * GAMEOBJECT_END) == 0;
+
+    if (!cacheHit)
     {
-        if (_fieldNotifyFlags & flags[index] ||
-                ((updateType == UPDATETYPE_VALUES ? _changesMask.GetBit(index) : m_uint32Values[index]) && (flags[index] & visibleFlag)) ||
-                (index == GAMEOBJECT_FLAGS && forcedFlags))
+        UpdateMask updateMask;
+        updateMask.SetCount(m_valuesCount);
+
+        std::array<uint32, GAMEOBJECT_END> fieldValues{};
+        std::size_t fieldCount = 0;
+        int32 dynamicFieldOffset = -1;
+        int32 flagsFieldOffset = -1;
+
+        uint32 const* flags = GameObjectUpdateFieldFlags;
+        for (uint16 index = 0; index < m_valuesCount; ++index)
         {
-            updateMask.SetBit(index);
-
-            if (index == GAMEOBJECT_DYNAMIC)
+            if (_fieldNotifyFlags & flags[index] ||
+                    ((updateType == UPDATETYPE_VALUES ? _changesMask.GetBit(index) : m_uint32Values[index]) && (flags[index] & visibleFlag)) ||
+                    (index == GAMEOBJECT_FLAGS && forcedFlags))
             {
-                uint16 dynFlags = 0;
-                int16 pathProgress = -1;
-                switch (GetGoType())
-                {
-                    case GAMEOBJECT_TYPE_QUESTGIVER:
-                        if (ActivateToQuest(target))
-                            dynFlags |= GO_DYNFLAG_LO_ACTIVATE;
-                        break;
-                    case GAMEOBJECT_TYPE_CHEST:
-                    case GAMEOBJECT_TYPE_GOOBER:
-                        if (ActivateToQuest(target))
-                        {
-                            dynFlags |= GO_DYNFLAG_LO_ACTIVATE;
-                            if (sWorld->getBoolConfig(CONFIG_OBJECT_SPARKLES))
-                                dynFlags |= GO_DYNFLAG_LO_SPARKLE;
-                        }
-                        else if (targetIsGM)
-                            dynFlags |= GO_DYNFLAG_LO_ACTIVATE;
-                        break;
-                    case GAMEOBJECT_TYPE_SPELL_FOCUS:
-                    case GAMEOBJECT_TYPE_GENERIC:
-                        if (ActivateToQuest(target) && sWorld->getBoolConfig(CONFIG_OBJECT_SPARKLES))
-                            dynFlags |= GO_DYNFLAG_LO_SPARKLE;
-                        break;
-                    case GAMEOBJECT_TYPE_TRANSPORT:
-                        if (StaticTransport const* t = ToStaticTransport())
-                            if (t->GetPauseTime())
-                            {
-                                if (GetGoState() == GO_STATE_READY)
-                                {
-                                    if (t->GetPathProgress() >= t->GetPauseTime()) // if not, send 100% progress
-                                        pathProgress = int16(float(t->GetPathProgress() - t->GetPauseTime()) / float(t->GetPeriod() - t->GetPauseTime()) * 65535.0f);
-                                }
-                                else
-                                {
-                                    if (t->GetPathProgress() <= t->GetPauseTime()) // if not, send 100% progress
-                                        pathProgress = int16(float(t->GetPathProgress()) / float(t->GetPauseTime()) * 65535.0f);
-                                }
-                            }
-                        // else it's ignored
-                        break;
-                    case GAMEOBJECT_TYPE_MO_TRANSPORT:
-                        if (MotionTransport const* t = ToMotionTransport())
-                            pathProgress = int16(float(t->GetPathProgress()) / float(t->GetPeriod()) * 65535.0f);
-                        break;
-                    default:
-                        break;
-                }
+                updateMask.SetBit(index);
+                int32 const fieldPos = static_cast<int32>(fieldCount * sizeof(uint32));
 
-                fieldBuffer << uint16(dynFlags);
-                fieldBuffer << int16(pathProgress);
-            }
-            else if (index == GAMEOBJECT_FLAGS)
-            {
-                uint32 goFlags = m_uint32Values[GAMEOBJECT_FLAGS];
-                if (GetGoType() == GAMEOBJECT_TYPE_CHEST && GetGOInfo() && GetGOInfo()->chest.groupLootRules && !IsLootAllowedFor(target))
+                if (index == GAMEOBJECT_DYNAMIC)
                 {
-                    goFlags |= GO_FLAG_LOCKED | GO_FLAG_NOT_SELECTABLE;
+                    dynamicFieldOffset = fieldPos;
+                    fieldValues[fieldCount++] = 0;
                 }
+                else
+                {
+                    if (index == GAMEOBJECT_FLAGS)
+                        flagsFieldOffset = fieldPos;
 
-                fieldBuffer << goFlags;
+                    uint32 val = m_uint32Values[index];
+                    EndianConvert(val);
+                    fieldValues[fieldCount++] = val;
+                }
             }
-            else
-                fieldBuffer << m_uint32Values[index];                // other cases
         }
+
+        uint32 const blockCount = updateMask.GetBlockCount();
+        std::size_t const maskBytes = sizeof(UpdateMask::ClientUpdateMaskType) * blockCount;
+        std::size_t const headerBytes = 1 + maskBytes;
+        std::size_t const fieldsBytes = sizeof(uint32) * fieldCount;
+
+        slot.Buffer[0] = static_cast<uint8>(blockCount);
+#if ACORE_ENDIAN == ACORE_LITTLEENDIAN
+        std::memcpy(slot.Buffer.data() + 1, updateMask.GetBlocks(), maskBytes);
+#else
+        for (uint32 i = 0; i < blockCount; ++i)
+            WriteGameObjectUInt32LE(slot.Buffer.data(), 1 + i * sizeof(uint32), updateMask.GetBlocks()[i]);
+#endif
+        if (fieldsBytes)
+            std::memcpy(slot.Buffer.data() + headerBytes, fieldValues.data(), fieldsBytes);
+
+        slot.Size = headerBytes + fieldsBytes;
+        slot.DynamicPos = dynamicFieldOffset >= 0 ? static_cast<int32>(headerBytes) + dynamicFieldOffset : -1;
+        slot.FlagsPos = flagsFieldOffset >= 0 ? static_cast<int32>(headerBytes) + flagsFieldOffset : -1;
+        slot.NeedsFlagsPatch = slot.FlagsPos >= 0 && isGroupLootChest;
+        slot.ObjectPtr = this;
+        slot.Guid = GetGUID();
+        slot.UpdateType = updateType;
+        slot.VisibleFlag = visibleFlag;
+        slot.FieldNotifyFlags = _fieldNotifyFlags;
+        slot.ForcedFlags = forcedFlags;
+        slot.ChangesMaskWord = maskWord;
+        std::memcpy(slot.ValuesSnapshot.data(), m_uint32Values, sizeof(uint32) * GAMEOBJECT_END);
+        slot.Valid = true;
     }
 
-    *data << uint8(updateMask.GetBlockCount());
-    updateMask.AppendToPacket(data);
-    data->append(fieldBuffer);
+    if (slot.DynamicPos < 0 && !slot.NeedsFlagsPatch)
+    {
+        data->append(slot.Buffer.data(), slot.Size);
+        return;
+    }
+
+    std::array<uint8, GameObjectBroadcastSlot::MaxBufferSize> scratch;
+    std::memcpy(scratch.data(), slot.Buffer.data(), slot.Size);
+
+    if (slot.DynamicPos >= 0)
+    {
+        uint16 dynFlags = 0;
+        int16 pathProgress = -1;
+        switch (GetGoType())
+        {
+            case GAMEOBJECT_TYPE_QUESTGIVER:
+                if (ActivateToQuest(target))
+                    dynFlags |= GO_DYNFLAG_LO_ACTIVATE;
+                break;
+            case GAMEOBJECT_TYPE_CHEST:
+            case GAMEOBJECT_TYPE_GOOBER:
+                if (ActivateToQuest(target))
+                {
+                    dynFlags |= GO_DYNFLAG_LO_ACTIVATE;
+                    if (sWorld->getBoolConfig(CONFIG_OBJECT_SPARKLES))
+                        dynFlags |= GO_DYNFLAG_LO_SPARKLE;
+                }
+                else if (targetIsGM)
+                    dynFlags |= GO_DYNFLAG_LO_ACTIVATE;
+                break;
+            case GAMEOBJECT_TYPE_SPELL_FOCUS:
+            case GAMEOBJECT_TYPE_GENERIC:
+                if (ActivateToQuest(target) && sWorld->getBoolConfig(CONFIG_OBJECT_SPARKLES))
+                    dynFlags |= GO_DYNFLAG_LO_SPARKLE;
+                break;
+            case GAMEOBJECT_TYPE_TRANSPORT:
+                if (StaticTransport const* t = ToStaticTransport())
+                    if (t->GetPauseTime())
+                    {
+                        if (GetGoState() == GO_STATE_READY)
+                        {
+                            if (t->GetPathProgress() >= t->GetPauseTime()) // if not, send 100% progress
+                                pathProgress = int16(float(t->GetPathProgress() - t->GetPauseTime()) / float(t->GetPeriod() - t->GetPauseTime()) * 65535.0f);
+                        }
+                        else
+                        {
+                            if (t->GetPathProgress() <= t->GetPauseTime()) // if not, send 100% progress
+                                pathProgress = int16(float(t->GetPathProgress()) / float(t->GetPauseTime()) * 65535.0f);
+                        }
+                    }
+                // else it's ignored
+                break;
+            case GAMEOBJECT_TYPE_MO_TRANSPORT:
+                if (MotionTransport const* t = ToMotionTransport())
+                    pathProgress = int16(float(t->GetPathProgress()) / float(t->GetPeriod()) * 65535.0f);
+                break;
+            default:
+                break;
+        }
+
+        EndianConvert(dynFlags);
+        EndianConvert(pathProgress);
+        std::memcpy(scratch.data() + slot.DynamicPos, &dynFlags, sizeof(uint16));
+        std::memcpy(scratch.data() + slot.DynamicPos + sizeof(uint16), &pathProgress, sizeof(int16));
+    }
+
+    if (slot.NeedsFlagsPatch)
+    {
+        uint32 goFlags = m_uint32Values[GAMEOBJECT_FLAGS];
+        if (!IsLootAllowedFor(target))
+            goFlags |= GO_FLAG_LOCKED | GO_FLAG_NOT_SELECTABLE;
+
+        WriteGameObjectUInt32LE(scratch.data(), static_cast<std::size_t>(slot.FlagsPos), goFlags);
+    }
+
+    data->append(scratch.data(), slot.Size);
 }
 
 void GameObject::GetRespawnPosition(float& x, float& y, float& z, float* ori /* = nullptr*/) const

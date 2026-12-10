@@ -25,6 +25,7 @@
 #include "AddonMgr.h"
 #include "ArenaSeasonMgr.h"
 #include "ArenaTeamMgr.h"
+#include "AsyncPathingPool.h"
 #include "AuctionHouseMgr.h"
 #include "AutobroadcastMgr.h"
 #include "BattlefieldMgr.h"
@@ -64,6 +65,7 @@
 #include "M2Stores.h"
 #include "MailMgr.h"
 #include "MapMgr.h"
+#include "MapTileScope.h"
 #include "Metric.h"
 #include "MotdMgr.h"
 #include "ObjectMgr.h"
@@ -81,9 +83,12 @@
 #include "SkillExtraItems.h"
 #include "SmartAI.h"
 #include "SpellMgr.h"
+#include "StageHistogram.h"
+#include "StringConvert.h"
 #include "TC9Sidecar.h"
 #include "TaskScheduler.h"
 #include "TicketMgr.h"
+#include "Tokenize.h"
 #include "Transport.h"
 #include "TransportMgr.h"
 #include "UpdateTime.h"
@@ -99,11 +104,47 @@
 #include "WorldPacket.h"
 #include "WorldSession.h"
 #include "WorldSessionMgr.h"
+#include "WorldSocketMgr.h"
 #include "WorldState.h"
 #include "WorldStateDefines.h"
 #include <boost/asio/ip/address.hpp>
+#include <chrono>
 #include <cmath>
 #include <ctime>
+
+namespace
+{
+    class ScopedWorldStageTimer
+    {
+    public:
+        ScopedWorldStageTimer(WorldUpdateTime& updateTime, TickStage stage, bool enabled)
+            : _updateTime(enabled ? &updateTime : nullptr), _stage(stage)
+        {
+            if (_updateTime)
+                _start = std::chrono::steady_clock::now();
+        }
+
+        ~ScopedWorldStageTimer()
+        {
+            if (!_updateTime)
+                return;
+
+            auto const elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - _start).count();
+            _updateTime->RecordStage(_stage, elapsed > 0 ? static_cast<uint64>(elapsed) : 0);
+        }
+
+        ScopedWorldStageTimer(ScopedWorldStageTimer const&) = delete;
+        ScopedWorldStageTimer& operator=(ScopedWorldStageTimer const&) = delete;
+        ScopedWorldStageTimer(ScopedWorldStageTimer&&) = delete;
+        ScopedWorldStageTimer& operator=(ScopedWorldStageTimer&&) = delete;
+
+    private:
+        WorldUpdateTime* _updateTime{ nullptr };
+        TickStage _stage;
+        std::chrono::steady_clock::time_point _start{};
+    };
+}
 
 std::atomic_long World::_stopEvent = false;
 std::atomic<uint8> World::_exitCode = SHUTDOWN_EXIT_CODE;
@@ -140,6 +181,8 @@ World::World()
 /// World destructor
 World::~World()
 {
+    sAsyncPathingPool->Stop();
+
     CliCommandHolder* command = nullptr;
     while (_cliCmdQueue.next(command))
         delete command;
@@ -193,6 +236,13 @@ void World::LoadConfigSettings(bool reload)
     sWorldSessionMgr->SetPlayerAmountLimit(sConfigMgr->GetOption<int32>("PlayerLimit", 1000));
 
     _worldConfig.Initialize(reload);
+
+    sWorldSocketMgr.ReloadBatcherConfig(static_cast<int>(getIntConfig(CONFIG_COMPRESSION)));
+    Map::SetDefaultPathBudgetUs(getIntConfig(CONFIG_PATHFINDING_TICK_BUDGET_US));
+    Map::SetTickProfilerEnabled(getBoolConfig(CONFIG_TICK_PROFILER_ENABLE));
+
+    if (reload && sAsyncPathingPool->IsRunning())
+        sAsyncPathingPool->SetMaxPendingRequests(getIntConfig(CONFIG_PATHFINDING_ASYNC_MAX_PENDING));
 
     ApplyMoveSpeedRates(getRate(RATE_MOVESPEED_NPC), getRate(RATE_MOVESPEED_PLAYER));
 
@@ -936,6 +986,59 @@ void World::SetInitialWorldSettings()
     LOG_INFO("server.loading", " ");
     sMapMgr->Initialize();
 
+    sAsyncPathingPool->Start(
+        getIntConfig(CONFIG_PATHFINDING_ASYNC_THREADS),
+        getIntConfig(CONFIG_PATHFINDING_ASYNC_MAX_PENDING));
+
+    if (getBoolConfig(CONFIG_ZONE_SCOPE_ENABLED))
+    {
+        uint32 const mapId = getIntConfig(CONFIG_ZONE_SCOPE_MAP_ID);
+        uint32 const haloTiles = getIntConfig(CONFIG_ZONE_SCOPE_HALO_TILES);
+        std::string_view const zoneIdsRaw = getStringConfig(CONFIG_ZONE_SCOPE_ZONE_IDS);
+        std::vector<uint32> zoneIds;
+
+        for (std::string_view token : Acore::Tokenize(zoneIdsRaw, ',', false))
+        {
+            while (!token.empty() && (token.front() == ' ' || token.front() == '\t'))
+                token.remove_prefix(1);
+
+            while (!token.empty() && (token.back() == ' ' || token.back() == '\t'))
+                token.remove_suffix(1);
+
+            if (token.empty())
+                continue;
+
+            if (Optional<uint32> parsed = Acore::StringTo<uint32>(token))
+                zoneIds.push_back(*parsed);
+            else
+                LOG_ERROR("server.loading", "ZoneScope.ZoneIds: ignoring invalid zone id '{}'", token);
+        }
+
+        if (zoneIds.empty())
+        {
+            LOG_ERROR("server.loading", "ZoneScope.Enabled is set but ZoneScope.ZoneIds contains no valid zone IDs; zone scope not applied.");
+        }
+        else
+        {
+            MapTileScope const scope = MapTileScope::BuildFromZoneIds(mapId, zoneIds, GetDataPath(), haloTiles);
+            if (scope.AllowedTileCount() == 0)
+            {
+                LOG_ERROR("server.loading", "ZoneScope: map {} with {} zone(s) matched 0 tiles; zone scope not applied.",
+                    mapId, zoneIds.size());
+            }
+            else if (sMapMgr->ConfigureZoneTileScope(mapId, scope, false))
+            {
+                LOG_INFO("server.loading", "ZoneScope: configured map {} with {} zone(s), halo {}, {} allowed tile(s)",
+                    mapId, zoneIds.size(), haloTiles, scope.AllowedTileCount());
+            }
+            else
+            {
+                LOG_ERROR("server.loading", "ZoneScope: failed to configure map {} (invalid or instanceable map); zone scope not applied.",
+                    mapId);
+            }
+        }
+    }
+
     LOG_INFO("server.loading", "Starting Game Event system...");
     LOG_INFO("server.loading", " ");
     uint32 nextGameEvent = sGameEventMgr->StartSystem();
@@ -1057,6 +1160,9 @@ void World::SetInitialWorldSettings()
             sMapMgr->GetMapUpdater()->wait();
     }
 
+    if (getBoolConfig(CONFIG_OBJECTMGR_SEAL_AFTER_BOOT))
+        sObjectMgr->Seal();
+
     uint32 startupDuration = GetMSTimeDiffToNow(startupBegin);
 
     LOG_INFO("server.loading", " ");
@@ -1069,6 +1175,7 @@ void World::SetInitialWorldSettings()
     {
         // exit() below skips the ordered teardown in main() (mapManagementHandle):
         // OutdoorPvP holds raw Map pointers and must go before the maps
+        sAsyncPathingPool->Stop();
         sBattlegroundMgr->DeleteAllBattlegrounds();
         sOutdoorPvPMgr->Die();
         sMapMgr->UnloadAll();
@@ -1131,6 +1238,9 @@ void World::DetectDBCLang()
 /// Update the World !
 void World::Update(uint32 diff)
 {
+    bool const profilerEnabled = getBoolConfig(CONFIG_TICK_PROFILER_ENABLE);
+    ScopedWorldStageTimer worldTotalTimer(sWorldUpdateTime, TickStage::WorldTotal, profilerEnabled);
+
     METRIC_TIMER("world_update_time_total");
 
     ///- Update the game time and check for shutdown time
@@ -1225,6 +1335,7 @@ void World::Update(uint32 diff)
 
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update sessions"));
+        ScopedWorldStageTimer stageTimer(sWorldUpdateTime, TickStage::WorldSessions, profilerEnabled);
         sWorldSessionMgr->UpdateSessions(diff);
     }
 
@@ -1255,6 +1366,8 @@ void World::Update(uint32 diff)
         sMapMgr->Update(diff);
     }
 
+    sGameEventMgr->SweepRetiredOverlays();
+
     sGroupMgr->ProcessPendingEndRolls();
 
     if (getBoolConfig(CONFIG_AUTOBROADCAST))
@@ -1268,32 +1381,37 @@ void World::Update(uint32 diff)
     }
 
     {
-        METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update battlegrounds"));
-        sBattlegroundMgr->Update(diff);
-    }
+        ScopedWorldStageTimer stageTimer(sWorldUpdateTime, TickStage::WorldBgPvpLfg, profilerEnabled);
 
-    {
-        METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update outdoor pvp"));
-        sOutdoorPvPMgr->Update(diff);
-    }
+        {
+            METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update battlegrounds"));
+            sBattlegroundMgr->Update(diff);
+        }
 
-    {
-        METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update worldstate"));
-        sWorldState->Update(diff);
-    }
+        {
+            METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update outdoor pvp"));
+            sOutdoorPvPMgr->Update(diff);
+        }
 
-    {
-        METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update battlefields"));
-        sBattlefieldMgr->Update(diff);
-    }
+        {
+            METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update worldstate"));
+            sWorldState->Update(diff);
+        }
 
-    {
-        METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update LFG 2"));
-        sLFGMgr->Update(diff, 2); // pussywizard: handle created proposals
+        {
+            METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update battlefields"));
+            sBattlefieldMgr->Update(diff);
+        }
+
+        {
+            METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update LFG 2"));
+            sLFGMgr->Update(diff, 2); // pussywizard: handle created proposals
+        }
     }
 
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Process query callbacks"));
+        ScopedWorldStageTimer stageTimer(sWorldUpdateTime, TickStage::WorldSqlCallbacks, profilerEnabled);
         // execute callbacks from sql queries that were queued recently
         ProcessQueryCallbacks();
     }
@@ -1320,7 +1438,7 @@ void World::Update(uint32 diff)
     }
 
     ///- Process Game events when necessary
-    if (_timers[WUPDATE_EVENTS].Passed())
+    if (_forceGameEventUpdate.exchange(false, std::memory_order_acq_rel) || _timers[WUPDATE_EVENTS].Passed())
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update game events"));
         _timers[WUPDATE_EVENTS].Reset();                   // to give time for Update() to be processed
@@ -1355,6 +1473,7 @@ void World::Update(uint32 diff)
 
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update world scripts"));
+        ScopedWorldStageTimer stageTimer(sWorldUpdateTime, TickStage::WorldScripts, profilerEnabled);
         sScriptMgr->OnWorldUpdate(diff);
     }
 
@@ -1438,10 +1557,7 @@ std::string_view World::getStringConfig(ServerConfigs index) const
 
 void World::ForceGameEventUpdate()
 {
-    _timers[WUPDATE_EVENTS].Reset();                   // to give time for Update() to be processed
-    uint32 nextGameEvent = sGameEventMgr->Update();
-    _timers[WUPDATE_EVENTS].SetInterval(nextGameEvent);
-    _timers[WUPDATE_EVENTS].Reset();
+    _forceGameEventUpdate.store(true, std::memory_order_release);
 }
 
 namespace Acore

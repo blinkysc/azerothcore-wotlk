@@ -52,6 +52,7 @@ class Object;
 class Pet;
 class Player;
 class Quest;
+class RefCountedPacketBufPtr;
 class SpellCastTargets;
 class SpellInfo;
 class Unit;
@@ -472,6 +473,8 @@ public:
     bool ProcessMovementInfo(MovementInfo& movementInfo, Unit* mover, Player* plrMover, WorldPacket& recvData);
 
     void SendPacket(WorldPacket const* packet);
+    /// Sends a pre-built shared buffer; packet must be non-null and match sharedBuf for hooks and stats.
+    void SendPacket(WorldPacket const* packet, RefCountedPacketBufPtr const& sharedBuf);
     void SendPetNameInvalid(uint32 error, std::string const& name, DeclinedName* declinedName);
     void SendPartyResult(PartyOperation operation, std::string const& member, PartyResult res, uint32 val = 0);
 
@@ -520,6 +523,7 @@ public:
     void SetSecurity(AccountTypes security) { _security = security; }
     std::string const& GetRemoteAddress() { return m_Address; }
     void SetPlayer(Player* player);
+    void SetSocketInWorld(bool inWorld);
     uint8 Expansion() const { return m_expansion; }
 
     void SetTotalTime(uint32 TotalTime) { m_total_time = TotalTime; }
@@ -1394,6 +1398,8 @@ private:
 
     CircularBuffer<std::pair<int64, uint32>> _timeSyncClockDeltaQueue; // first member: clockDelta. Second member: latency of the packet exchange that was used to compute that clockDelta.
     int64 _timeSyncClockDelta;
+    void SendPacketInternal(WorldPacket const* packet, RefCountedPacketBufPtr const* sharedBuf);
+
     void ComputeNewClockDelta();
 
     std::map<uint32, uint32> _pendingTimeSyncRequests; // key: counter. value: server time when packet with that counter was sent.

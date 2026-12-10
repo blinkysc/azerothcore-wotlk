@@ -37,6 +37,7 @@
 #include "LFGMgr.h"
 #include "Log.h"
 #include "MapMgr.h"
+#include "OutdoorPvP.h"
 #include "Pet.h"
 #include "PoolMgr.h"
 #include "RaceMgr.h"
@@ -55,6 +56,7 @@
 #include "World.h"
 #include <boost/algorithm/string.hpp>
 #include <numeric>
+#include <optional>
 
 ScriptMapMap sSpellScripts;
 ScriptMapMap sEventScripts;
@@ -297,12 +299,9 @@ bool SpellClickInfo::IsFitToRequirements(Unit const* clicker, Unit const* clicke
 }
 
 ObjectMgr::ObjectMgr():
-    _auctionId(1),
-    _equipmentSetGuid(1),
-    _mailId(1),
-    _hiPetNumber(1),
-    _creatureSpawnId(1),
-    _gameObjectSpawnId(1),
+    _equipmentSetGuid(sGuidMgr->EquipmentSetGuidCounter()),
+    _mailId(sGuidMgr->MailIdCounter()),
+    _hiPetNumber(sGuidMgr->PetNumberCounter()),
     DBCLocaleIndex(LOCALE_enUS)
 {
     for (uint8 i = 0; i < MAX_CLASSES; ++i)
@@ -392,6 +391,9 @@ void ObjectMgr::AddLocaleString(std::string&& s, LocaleConstant locale, std::vec
 
 void ObjectMgr::LoadCreatureLocales()
 {
+    if (RejectIfSealed("LoadCreatureLocales"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _creatureLocaleStore.clear();                              // need for reload case
@@ -421,6 +423,9 @@ void ObjectMgr::LoadCreatureLocales()
 
 void ObjectMgr::LoadGossipMenuItemsLocales()
 {
+    if (RejectIfSealed("LoadGossipMenuItemsLocales"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _gossipMenuItemsLocaleStore.clear();                              // need for reload case
@@ -492,6 +497,9 @@ void ObjectMgr::LoadPetNamesLocales()
 
 void ObjectMgr::LoadPointOfInterestLocales()
 {
+    if (RejectIfSealed("LoadPointOfInterestLocales"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _pointOfInterestLocaleStore.clear();                              // need for reload case
@@ -583,6 +591,9 @@ void ObjectMgr::LoadCreatureTemplates()
 */
 void ObjectMgr::LoadCreatureTemplate(Field* fields, bool triggerHook)
 {
+    if (RejectIfSealed("LoadCreatureTemplate"))
+        return;
+
     uint32 entry = fields[0].Get<uint32>();
 
     CreatureTemplate& creatureTemplate = _creatureTemplateStore[entry];
@@ -1556,6 +1567,9 @@ void ObjectMgr::LoadEquipmentTemplates()
 
 void ObjectMgr::LoadCreatureMovementOverrides()
 {
+    if (RejectIfSealed("LoadCreatureMovementOverrides"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _creatureMovementOverrides.clear();
@@ -1919,6 +1933,9 @@ uint32 ObjectMgr::GetModelForShapeshift(ShapeshiftForm form, Player* player) con
 
 void ObjectMgr::LoadLinkedRespawn()
 {
+    if (RejectIfSealed("LoadLinkedRespawn"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _linkedRespawnStore.clear();
@@ -2102,8 +2119,135 @@ void ObjectMgr::LoadLinkedRespawn()
     LOG_INFO("server.loading", " ");
 }
 
+void ObjectMgr::Seal()
+{
+    if (_sealed.load(std::memory_order_acquire))
+        return;
+
+    // Strip any pooled quests inserted into base relation maps during startup so runtime pool
+    // rotations only touch PoolMgr / GameEventMgr overlays and never dirty sealed ObjectMgr pages.
+    auto stripPooled = [](QuestRelations& relations)
+    {
+        for (auto itr = relations.begin(); itr != relations.end(); )
+        {
+            if (sPoolMgr->IsPartOfAPool<Quest>(itr->second) != 0)
+                itr = relations.erase(itr);
+            else
+                ++itr;
+        }
+    };
+
+    stripPooled(_creatureQuestRelations);
+    stripPooled(_goQuestRelations);
+
+    sPoolMgr->RebuildAllActivePooledQuestRelations();
+    sGameEventMgr->RebuildAllMergedQuestRelations();
+
+    _sealed.store(true, std::memory_order_release);
+    LOG_INFO("server.loading", "ObjectMgr sealed; runtime mutations to static world data are now disabled.");
+}
+
+bool ObjectMgr::RejectIfSealed(char const* caller) const
+{
+    if (!_sealed.load(std::memory_order_acquire))
+        return false;
+
+    LOG_ERROR("server.worldserver", "ObjectMgr::{} called while ObjectMgr is sealed; ignoring runtime mutation.", caller);
+    return true;
+}
+
+QuestRelationBounds ObjectMgr::GetGOQuestRelationBounds(uint32 go_entry)
+{
+    QuestRelationBounds merged;
+    if (sGameEventMgr->TryGetMergedGOQuestRelationBounds(go_entry, merged))
+        return merged;
+
+    return _goQuestRelations.equal_range(go_entry);
+}
+
+QuestRelationBounds ObjectMgr::GetCreatureQuestRelationBounds(uint32 creature_entry)
+{
+    QuestRelationBounds merged;
+    if (sGameEventMgr->TryGetMergedCreatureQuestRelationBounds(creature_entry, merged))
+        return merged;
+
+    return _creatureQuestRelations.equal_range(creature_entry);
+}
+
+CreatureData const* ObjectMgr::GetCreatureData(ObjectGuid::LowType spawnId) const
+{
+    if (CreatureData const* overrideData = sGameEventMgr->GetActiveEventCreatureOverride(spawnId))
+        return overrideData;
+
+    CreatureDataContainer::const_iterator itr = _creatureDataStore.find(spawnId);
+    if (itr != _creatureDataStore.end())
+        return &itr->second;
+
+    return OutdoorPvP::GetDynamicCreatureData(spawnId);
+}
+
+GameObjectData const* ObjectMgr::GetGameObjectData(ObjectGuid::LowType spawnId) const
+{
+    GameObjectDataContainer::const_iterator itr = _gameObjectDataStore.find(spawnId);
+    if (itr != _gameObjectDataStore.end())
+        return &itr->second;
+
+    return OutdoorPvP::GetDynamicGameObjectData(spawnId);
+}
+
+CreatureData& ObjectMgr::NewOrExistCreatureData(ObjectGuid::LowType spawnId)
+{
+    if (RejectIfSealed("NewOrExistCreatureData"))
+    {
+        static thread_local std::optional<CreatureData> scratch;
+        if (CreatureData const* existing = GetCreatureData(spawnId))
+            scratch.emplace(*existing);
+        else
+            scratch.emplace();
+
+        return *scratch;
+    }
+
+    return _creatureDataStore[spawnId];
+}
+
+GameObjectData& ObjectMgr::NewGOData(ObjectGuid::LowType guid)
+{
+    if (RejectIfSealed("NewGOData"))
+    {
+        static thread_local std::optional<GameObjectData> scratch;
+        if (GameObjectData const* existing = GetGameObjectData(guid))
+            scratch.emplace(*existing);
+        else
+            scratch.emplace();
+
+        return *scratch;
+    }
+
+    return _gameObjectDataStore[guid];
+}
+
+void ObjectMgr::SetDBCLocaleIndex(LocaleConstant locale)
+{
+    if (RejectIfSealed("SetDBCLocaleIndex"))
+        return;
+
+    DBCLocaleIndex = locale;
+}
+
+VendorItemData const* ObjectMgr::GetNpcVendorItemList(uint32 entry) const
+{
+    if (VendorItemData const* eventVendors = sGameEventMgr->GetActiveEventVendorItemList(entry))
+        return eventVendors;
+
+    return GetBaseNpcVendorItemList(entry);
+}
+
 bool ObjectMgr::SetCreatureLinkedRespawn(ObjectGuid::LowType guidLow, ObjectGuid::LowType linkedGuidLow)
 {
+    if (RejectIfSealed("SetCreatureLinkedRespawn"))
+        return false;
+
     if (!guidLow)
         return false;
 
@@ -2576,6 +2720,9 @@ CreatureData const* ObjectMgr::LoadCreatureDataFromDB(ObjectGuid::LowType spawnI
     if (data)
         return data;
 
+    if (RejectIfSealed("LoadCreatureDataFromDB"))
+        return nullptr;
+
     QueryResult result = WorldDatabase.Query("SELECT creature.guid, id, map, equipment_id, "
         "position_x, position_y, position_z, orientation, spawntimesecs, wander_distance, "
         "currentwaypoint, curhealth, curmana, MovementType, spawnMask, phaseMask, "
@@ -2781,6 +2928,9 @@ void ObjectMgr::LoadCreatureSparring()
 
 void ObjectMgr::AddCreatureToGrid(ObjectGuid::LowType guid, CreatureData const* data)
 {
+    if (RejectIfSealed("AddCreatureToGrid"))
+        return;
+
     uint8 mask = data->spawnMask;
     for (uint8 i = 0; mask != 0; i++, mask >>= 1)
     {
@@ -2795,6 +2945,9 @@ void ObjectMgr::AddCreatureToGrid(ObjectGuid::LowType guid, CreatureData const* 
 
 void ObjectMgr::RemoveCreatureFromGrid(ObjectGuid::LowType guid, CreatureData const* data)
 {
+    if (RejectIfSealed("RemoveCreatureFromGrid"))
+        return;
+
     uint8 mask = data->spawnMask;
     for (uint8 i = 0; mask != 0; i++, mask >>= 1)
     {
@@ -2809,6 +2962,9 @@ void ObjectMgr::RemoveCreatureFromGrid(ObjectGuid::LowType guid, CreatureData co
 
 ObjectGuid::LowType ObjectMgr::AddGOData(uint32 entry, uint32 mapId, float x, float y, float z, float o, uint32 spawntimedelay, float rotation0, float rotation1, float rotation2, float rotation3)
 {
+    if (RejectIfSealed("AddGOData"))
+        return 0;
+
     GameObjectTemplate const* goinfo = GetGameObjectTemplate(entry);
     if (!goinfo)
         return 0;
@@ -2862,6 +3018,9 @@ ObjectGuid::LowType ObjectMgr::AddGOData(uint32 entry, uint32 mapId, float x, fl
 
 ObjectGuid::LowType ObjectMgr::AddCreData(uint32 entry, uint32 mapId, float x, float y, float z, float o, uint32 spawntimedelay)
 {
+    if (RejectIfSealed("AddCreData"))
+        return 0;
+
     CreatureTemplate const* cInfo = GetCreatureTemplate(entry);
     if (!cInfo)
         return 0;
@@ -3111,6 +3270,9 @@ GameObjectData const* ObjectMgr::LoadGameObjectDataFromDB(ObjectGuid::LowType sp
     if (data)
         return data;
 
+    if (RejectIfSealed("LoadGameObjectDataFromDB"))
+        return nullptr;
+
     QueryResult result = WorldDatabase.Query("SELECT gameobject.guid, id, map, position_x, position_y, position_z, orientation, "
         "rotation0, rotation1, rotation2, rotation3, spawntimesecs, animprogress, state, spawnMask, phaseMask, "
         "ScriptName "
@@ -3233,6 +3395,9 @@ GameObjectData const* ObjectMgr::LoadGameObjectDataFromDB(ObjectGuid::LowType sp
 
 void ObjectMgr::AddGameobjectToGrid(ObjectGuid::LowType guid, GameObjectData const* data)
 {
+    if (RejectIfSealed("AddGameobjectToGrid"))
+        return;
+
     uint8 mask = data->spawnMask;
     for (uint8 i = 0; mask != 0; i++, mask >>= 1)
     {
@@ -3247,6 +3412,9 @@ void ObjectMgr::AddGameobjectToGrid(ObjectGuid::LowType guid, GameObjectData con
 
 void ObjectMgr::RemoveGameobjectFromGrid(ObjectGuid::LowType guid, GameObjectData const* data)
 {
+    if (RejectIfSealed("RemoveGameobjectFromGrid"))
+        return;
+
     uint8 mask = data->spawnMask;
     for (uint8 i = 0; mask != 0; i++, mask >>= 1)
     {
@@ -3261,6 +3429,9 @@ void ObjectMgr::RemoveGameobjectFromGrid(ObjectGuid::LowType guid, GameObjectDat
 
 void ObjectMgr::LoadItemLocales()
 {
+    if (RejectIfSealed("LoadItemLocales"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _itemLocaleStore.clear();                                 // need for reload case
@@ -3943,6 +4114,9 @@ ItemTemplate const* ObjectMgr::GetItemTemplate(uint32 entry)
 
 void ObjectMgr::LoadItemSetNameLocales()
 {
+    if (RejectIfSealed("LoadItemSetNameLocales"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _itemSetNameLocaleStore.clear();                                 // need for reload case
@@ -3971,6 +4145,9 @@ void ObjectMgr::LoadItemSetNameLocales()
 
 void ObjectMgr::LoadItemSetNames()
 {
+    if (RejectIfSealed("LoadItemSetNames"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _itemSetNameStore.clear();                               // needed for reload case
@@ -4055,6 +4232,9 @@ void ObjectMgr::LoadItemSetNames()
 
 void ObjectMgr::LoadVehicleTemplateAccessories()
 {
+    if (RejectIfSealed("LoadVehicleTemplateAccessories"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _vehicleTemplateAccessoryStore.clear();                           // needed for reload case
@@ -4111,6 +4291,9 @@ void ObjectMgr::LoadVehicleTemplateAccessories()
 
 void ObjectMgr::LoadVehicleAccessories()
 {
+    if (RejectIfSealed("LoadVehicleAccessories"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _vehicleAccessoryStore.clear();                           // needed for reload case
@@ -5155,6 +5338,9 @@ void ObjectMgr::BuildPlayerLevelInfo(uint8 race, uint8 _class, uint8 level, Play
 
 void ObjectMgr::LoadQuests()
 {
+    if (RejectIfSealed("LoadQuests"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     // For reload case
@@ -5979,6 +6165,9 @@ void ObjectMgr::LoadQuests()
 
 void ObjectMgr::LoadQuestLocales()
 {
+    if (RejectIfSealed("LoadQuestLocales"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _questLocaleStore.clear();                                // need for reload case
@@ -6015,6 +6204,9 @@ void ObjectMgr::LoadQuestLocales()
 
 void ObjectMgr::AddQuestLocaleForTest(uint32 entry, LocaleConstant locale, std::string title)
 {
+    if (RejectIfSealed("AddQuestLocaleForTest"))
+        return;
+
     if (locale == LOCALE_enUS || static_cast<uint32>(locale) >= TOTAL_LOCALES || title.empty())
         return;
 
@@ -6023,11 +6215,17 @@ void ObjectMgr::AddQuestLocaleForTest(uint32 entry, LocaleConstant locale, std::
 
 void ObjectMgr::RemoveQuestLocaleForTest(uint32 entry)
 {
+    if (RejectIfSealed("RemoveQuestLocaleForTest"))
+        return;
+
     _questLocaleStore.erase(entry);
 }
 
 void ObjectMgr::LoadScripts(ScriptsType type)
 {
+    if (RejectIfSealed("LoadScripts"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     ScriptMapMap* scripts = GetScriptsMapByType(type);
@@ -6441,6 +6639,9 @@ void ObjectMgr::LoadWaypointScripts()
 
 void ObjectMgr::LoadSpellScriptNames()
 {
+    if (RejectIfSealed("LoadSpellScriptNames"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _spellScriptsStore.clear();                            // need for reload case
@@ -6501,6 +6702,9 @@ void ObjectMgr::LoadSpellScriptNames()
 
 void ObjectMgr::ValidateSpellScripts()
 {
+    if (RejectIfSealed("ValidateSpellScripts"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     if (_spellScriptsStore.empty())
@@ -6571,6 +6775,9 @@ void ObjectMgr::InitializeSpellInfoPrecomputedData()
 
 void ObjectMgr::LoadPageTexts()
 {
+    if (RejectIfSealed("LoadPageTexts"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     //                                               0     1       2
@@ -6621,6 +6828,9 @@ PageText const* ObjectMgr::GetPageText(uint32 pageEntry)
 
 void ObjectMgr::LoadPageTextLocales()
 {
+    if (RejectIfSealed("LoadPageTextLocales"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _pageTextLocaleStore.clear();                             // need for reload case
@@ -6874,6 +7084,9 @@ void ObjectMgr::LoadGossipText()
 
 void ObjectMgr::LoadNpcTextLocales()
 {
+    if (RejectIfSealed("LoadNpcTextLocales"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _npcTextLocaleStore.clear();                              // need for reload case
@@ -6909,6 +7122,9 @@ void ObjectMgr::LoadNpcTextLocales()
 
 void ObjectMgr::LoadQuestAreaTriggers()
 {
+    if (RejectIfSealed("LoadQuestAreaTriggers"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _questAreaTriggerStore.clear();                           // need for reload case
@@ -6985,6 +7201,9 @@ QuestGreeting const* ObjectMgr::GetQuestGreeting(TypeID type, uint32 id) const
 
 void ObjectMgr::LoadQuestGreetings()
 {
+    if (RejectIfSealed("LoadQuestGreetings"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _questGreetingStore.clear(); // For reload case
@@ -7039,6 +7258,9 @@ void ObjectMgr::LoadQuestGreetings()
 
 void ObjectMgr::LoadQuestGreetingsLocales()
 {
+    if (RejectIfSealed("LoadQuestGreetingsLocales"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     //                                               0     1      2       3
@@ -7100,6 +7322,9 @@ void ObjectMgr::LoadQuestGreetingsLocales()
 
 void ObjectMgr::LoadQuestOfferRewardLocale()
 {
+    if (RejectIfSealed("LoadQuestOfferRewardLocale"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _questOfferRewardLocaleStore.clear(); // need for reload case
@@ -7129,6 +7354,9 @@ void ObjectMgr::LoadQuestOfferRewardLocale()
 
 void ObjectMgr::LoadQuestRequestItemsLocale()
 {
+    if (RejectIfSealed("LoadQuestRequestItemsLocale"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _questRequestItemsLocaleStore.clear(); // need for reload case
@@ -7158,6 +7386,9 @@ void ObjectMgr::LoadQuestRequestItemsLocale()
 
 void ObjectMgr::LoadTavernAreaTriggers()
 {
+    if (RejectIfSealed("LoadTavernAreaTriggers"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _tavernAreaTriggerStore.clear();                          // need for reload case
@@ -7199,6 +7430,9 @@ void ObjectMgr::LoadTavernAreaTriggers()
 
 void ObjectMgr::LoadAreaTriggerScripts()
 {
+    if (RejectIfSealed("LoadAreaTriggerScripts"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _areaTriggerScriptStore.clear();                            // need for reload case
@@ -7346,6 +7580,9 @@ uint32 ObjectMgr::GetTaxiMountDisplayId(uint32 id, TeamId teamId, bool allowed_a
 
 void ObjectMgr::LoadAreaTriggers()
 {
+    if (RejectIfSealed("LoadAreaTriggers"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _areaTriggerStore.clear();
@@ -7396,6 +7633,9 @@ void ObjectMgr::LoadAreaTriggers()
 
 void ObjectMgr::LoadAreaTriggerTeleports()
 {
+    if (RejectIfSealed("LoadAreaTriggerTeleports"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _areaTriggerTeleportStore.clear();                                  // need for reload case
@@ -7457,6 +7697,9 @@ void ObjectMgr::LoadAreaTriggerTeleports()
 
 void ObjectMgr::LoadAccessRequirements()
 {
+    if (RejectIfSealed("LoadAccessRequirements"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     if (!_accessRequirementStore.empty())
@@ -7694,30 +7937,30 @@ void ObjectMgr::SetHighestGuids()
     };
 
     // Deleted characters retain Realm First! achievements; reserve their GUIDs too.
-    setNextGuid(GetGuidSequenceGenerator<HighGuid::Player>(), HighGuid::Player,
+    setNextGuid(sGuidMgr->GetGenerator<HighGuid::Player>(), HighGuid::Player,
         "SELECT GREATEST("
         "COALESCE((SELECT MAX(guid) FROM characters), 0), "
         "COALESCE((SELECT MAX(guid) FROM character_achievement), 0))");
-    setNextGuid(GetGuidSequenceGenerator<HighGuid::Item>(), HighGuid::Item,
+    setNextGuid(sGuidMgr->GetGenerator<HighGuid::Item>(), HighGuid::Item,
         "SELECT MAX(guid) FROM item_instance");
 
     // Cleanup other tables from not existed guids ( >= _hiItemGuid)
-    CharacterDatabase.Execute("DELETE FROM character_inventory WHERE item >= '{}'", GetGuidSequenceGenerator<HighGuid::Item>().GetNextAfterMaxUsed());     // One-time query
-    CharacterDatabase.Execute("DELETE FROM mail_items WHERE item_guid >= '{}'", GetGuidSequenceGenerator<HighGuid::Item>().GetNextAfterMaxUsed());         // One-time query
-    CharacterDatabase.Execute("DELETE FROM auctionhouse WHERE itemguid >= '{}'", GetGuidSequenceGenerator<HighGuid::Item>().GetNextAfterMaxUsed());        // One-time query
-    CharacterDatabase.Execute("DELETE FROM guild_bank_item WHERE item_guid >= '{}'", GetGuidSequenceGenerator<HighGuid::Item>().GetNextAfterMaxUsed());    // One-time query
+    CharacterDatabase.Execute("DELETE FROM character_inventory WHERE item >= '{}'", sGuidMgr->GetGenerator<HighGuid::Item>().GetNextAfterMaxUsed());     // One-time query
+    CharacterDatabase.Execute("DELETE FROM mail_items WHERE item_guid >= '{}'", sGuidMgr->GetGenerator<HighGuid::Item>().GetNextAfterMaxUsed());         // One-time query
+    CharacterDatabase.Execute("DELETE FROM auctionhouse WHERE itemguid >= '{}'", sGuidMgr->GetGenerator<HighGuid::Item>().GetNextAfterMaxUsed());        // One-time query
+    CharacterDatabase.Execute("DELETE FROM guild_bank_item WHERE item_guid >= '{}'", sGuidMgr->GetGenerator<HighGuid::Item>().GetNextAfterMaxUsed());    // One-time query
 
     QueryResult result = WorldDatabase.Query("SELECT MAX(guid) FROM transports");
     if (result)
-        GetGuidSequenceGenerator<HighGuid::Mo_Transport>().Set((*result)[0].Get<uint32>() + 1);
+        sGuidMgr->GetGenerator<HighGuid::Mo_Transport>().Set((*result)[0].Get<uint32>() + 1);
 
     result = CharacterDatabase.Query("SELECT MAX(id) FROM auctionhouse");
     if (result)
-        _auctionId = (*result)[0].Get<uint32>() + 1;
+        sGuidMgr->SetNextAuctionID((*result)[0].Get<uint32>() + 1);
 
     result = CharacterDatabase.Query("SELECT MAX(id) FROM mail");
     if (result)
-        _mailId = (*result)[0].Get<uint32>() + 1;
+        sGuidMgr->SetNextMailID((*result)[0].Get<uint32>() + 1);
 
     result = CharacterDatabase.Query("SELECT MAX(arenateamid) FROM arena_team");
     if (result)
@@ -7729,7 +7972,7 @@ void ObjectMgr::SetHighestGuids()
 
     result = CharacterDatabase.Query("SELECT MAX(setguid) FROM character_equipmentsets");
     if (result)
-        _equipmentSetGuid = (*result)[0].Get<uint64>() + 1;
+        sGuidMgr->SetNextEquipmentSetGuid((*result)[0].Get<uint64>() + 1);
 
     result = CharacterDatabase.Query("SELECT MAX(guildId) FROM guild");
     if (result)
@@ -7737,66 +7980,43 @@ void ObjectMgr::SetHighestGuids()
 
     result = WorldDatabase.Query("SELECT MAX(guid) FROM creature");
     if (result)
-        _creatureSpawnId = (*result)[0].Get<uint32>() + 1;
+        sGuidMgr->SetNextCreatureSpawnId((*result)[0].Get<uint32>() + 1);
 
     result = WorldDatabase.Query("SELECT MAX(guid) FROM gameobject");
     if (result)
-        _gameObjectSpawnId = (*result)[0].Get<uint32>() + 1;
+        sGuidMgr->SetNextGameObjectSpawnId((*result)[0].Get<uint32>() + 1);
 }
 
 uint32 ObjectMgr::GenerateAuctionID()
 {
-    if (_auctionId >= 0xFFFFFFFE)
-    {
-        LOG_ERROR("server.worldserver", "Auctions ids overflow!! Can't continue, shutting down server. ");
-        World::StopNow(ERROR_EXIT_CODE);
-    }
-    return _auctionId++;
+    return sGuidMgr->GenerateAuctionID();
 }
 
 uint64 ObjectMgr::GenerateEquipmentSetGuid()
 {
-    if (_equipmentSetGuid >= uint64(0xFFFFFFFFFFFFFFFELL))
-    {
-        LOG_ERROR("server.worldserver", "EquipmentSet guid overflow!! Can't continue, shutting down server. ");
-        World::StopNow(ERROR_EXIT_CODE);
-    }
-    return _equipmentSetGuid++;
+    return sGuidMgr->GenerateEquipmentSetGuid();
 }
 
 uint32 ObjectMgr::GenerateMailID()
 {
-    if (_mailId >= 0xFFFFFFFE)
-    {
-        LOG_ERROR("server.worldserver", "Mail ids overflow!! Can't continue, shutting down server. ");
-        World::StopNow(ERROR_EXIT_CODE);
-    }
-    std::lock_guard<std::mutex> guard(_mailIdMutex);
-    return _mailId++;
+    return sGuidMgr->GenerateMailID();
 }
 
 uint32 ObjectMgr::GenerateCreatureSpawnId()
 {
-    if (_creatureSpawnId >= uint32(0xFFFFFF))
-    {
-        LOG_ERROR("server.worldserver", "Creature spawn id overflow!! Can't continue, shutting down server. Search on forum for TCE00007 for more info.");
-        World::StopNow(ERROR_EXIT_CODE);
-    }
-    return _creatureSpawnId++;
+    return sGuidMgr->GenerateCreatureSpawnId();
 }
 
 uint32 ObjectMgr::GenerateGameObjectSpawnId()
 {
-    if (_gameObjectSpawnId >= uint32(0xFFFFFF))
-    {
-        LOG_ERROR("server.worldserver", "GameObject spawn id overflow!! Can't continue, shutting down server. Search on forum for TCE00007 for more info. ");
-        World::StopNow(ERROR_EXIT_CODE);
-    }
-    return _gameObjectSpawnId++;
+    return sGuidMgr->GenerateGameObjectSpawnId();
 }
 
 void ObjectMgr::LoadGameObjectLocales()
 {
+    if (RejectIfSealed("LoadGameObjectLocales"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _gameObjectLocaleStore.clear(); // need for reload case
@@ -8181,7 +8401,8 @@ void ObjectMgr::LoadExplorationBaseXP()
 
 uint32 ObjectMgr::GetBaseXP(uint8 level)
 {
-    return _baseXPTable[level] ? _baseXPTable[level] : 0;
+    BaseXPContainer::const_iterator itr = _baseXPTable.find(level);
+    return itr != _baseXPTable.end() ? itr->second : 0;
 }
 
 uint32 ObjectMgr::GetXPForLevel(uint8 level) const
@@ -8231,32 +8452,31 @@ void ObjectMgr::LoadPetNumber()
     if (result)
     {
         Field* fields = result->Fetch();
-        _hiPetNumber = fields[0].Get<uint32>() + 1;
+        sGuidMgr->SetNextPetNumber(fields[0].Get<uint32>() + 1);
     }
 
-    LOG_INFO("server.loading", ">> Loaded The Max Pet Number: {} in {} ms", _hiPetNumber - 1, GetMSTimeDiffToNow(oldMSTime));
+    LOG_INFO("server.loading", ">> Loaded The Max Pet Number: {} in {} ms", sGuidMgr->GetNextPetNumber() - 1, GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
 }
 
 std::string ObjectMgr::GeneratePetNameLocale(uint32 entry, LocaleConstant locale)
 {
-    std::vector<std::string>& list0 = _petHalfLocaleName0[std::make_pair(entry, locale)];
-    std::vector<std::string>& list1 = _petHalfLocaleName1[std::make_pair(entry, locale)];
+    auto const key = std::make_pair(entry, locale);
+    auto const itr0 = _petHalfLocaleName0.find(key);
+    auto const itr1 = _petHalfLocaleName1.find(key);
+    if (itr0 == _petHalfLocaleName0.end() || itr1 == _petHalfLocaleName1.end() || itr0->second.empty() || itr1->second.empty())
+        return GeneratePetName(entry);
 
-    if (list0.empty() || list1.empty())
-    {
-       return GeneratePetName(entry);
-    }
-
+    std::vector<std::string> const& list0 = itr0->second;
+    std::vector<std::string> const& list1 = itr1->second;
     return *(list0.begin() + urand(0, list0.size() - 1)) + *(list1.begin() + urand(0, list1.size() - 1));
 }
 
 std::string ObjectMgr::GeneratePetName(uint32 entry)
 {
-    std::vector<std::string>& list0 = _petHalfName0[entry];
-    std::vector<std::string>& list1 = _petHalfName1[entry];
-
-    if (list0.empty() || list1.empty())
+    auto const itr0 = _petHalfName0.find(entry);
+    auto const itr1 = _petHalfName1.find(entry);
+    if (itr0 == _petHalfName0.end() || itr1 == _petHalfName1.end() || itr0->second.empty() || itr1->second.empty())
     {
         CreatureTemplate const* cinfo = GetCreatureTemplate(entry);
         char const* petname = GetPetName(cinfo->family, sWorld->GetDefaultDbcLocale());
@@ -8266,17 +8486,21 @@ std::string ObjectMgr::GeneratePetName(uint32 entry)
         return std::string(petname);
     }
 
+    std::vector<std::string> const& list0 = itr0->second;
+    std::vector<std::string> const& list1 = itr1->second;
     return *(list0.begin() + urand(0, list0.size() - 1)) + *(list1.begin() + urand(0, list1.size() - 1));
 }
 
 uint32 ObjectMgr::GeneratePetNumber()
 {
-    std::lock_guard<std::mutex> guard(_hiPetNumberMutex);
-    return ++_hiPetNumber;
+    return sGuidMgr->GeneratePetNumber();
 }
 
 void ObjectMgr::LoadReputationRewardRate()
 {
+    if (RejectIfSealed("LoadReputationRewardRate"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _repRewardRateStore.clear();                             // for reload case
@@ -8365,6 +8589,9 @@ void ObjectMgr::LoadReputationRewardRate()
 
 void ObjectMgr::LoadReputationOnKill()
 {
+    if (RejectIfSealed("LoadReputationOnKill"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     // For reload case
@@ -8439,6 +8666,9 @@ void ObjectMgr::LoadReputationOnKill()
 
 void ObjectMgr::LoadReputationSpilloverTemplate()
 {
+    if (RejectIfSealed("LoadReputationSpilloverTemplate"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _repSpilloverTemplateStore.clear();                      // for reload case
@@ -8556,6 +8786,9 @@ void ObjectMgr::LoadReputationSpilloverTemplate()
 
 void ObjectMgr::LoadPointsOfInterest()
 {
+    if (RejectIfSealed("LoadPointsOfInterest"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _pointsOfInterestStore.clear();                              // need for reload case
@@ -8604,6 +8837,9 @@ void ObjectMgr::LoadPointsOfInterest()
 
 void ObjectMgr::LoadQuestPOI()
 {
+    if (RejectIfSealed("LoadQuestPOI"))
+        return;
+
     if (!sWorld->getBoolConfig(CONFIG_QUEST_POI_ENABLED))
     {
         LOG_INFO("server.loading", ">> Loaded 0 quest POI definitions. Disabled by config.");
@@ -8687,6 +8923,9 @@ void ObjectMgr::LoadQuestPOI()
 
 void ObjectMgr::LoadNPCSpellClickSpells()
 {
+    if (RejectIfSealed("LoadNPCSpellClickSpells"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _spellClickInfoStore.clear();
@@ -8754,6 +8993,9 @@ void ObjectMgr::LoadNPCSpellClickSpells()
 
 void ObjectMgr::DeleteCreatureData(ObjectGuid::LowType guid)
 {
+    if (RejectIfSealed("DeleteCreatureData"))
+        return;
+
     // remove mapid*cellid -> guid_set map
     CreatureData const* data = GetCreatureData(guid);
     if (data)
@@ -8764,6 +9006,9 @@ void ObjectMgr::DeleteCreatureData(ObjectGuid::LowType guid)
 
 void ObjectMgr::DeleteGOData(ObjectGuid::LowType guid)
 {
+    if (RejectIfSealed("DeleteGOData"))
+        return;
+
     // remove mapid*cellid -> guid_set map
     GameObjectData const* data = GetGameObjectData(guid);
     if (data)
@@ -8787,6 +9032,9 @@ SpawnData const* ObjectMgr::GetSpawnData(SpawnObjectType type, ObjectGuid::LowTy
 
 void ObjectMgr::LoadSpawnGroupTemplates()
 {
+    if (RejectIfSealed("LoadSpawnGroupTemplates"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _spawnGroupDataStore.clear();
@@ -8845,6 +9093,9 @@ void ObjectMgr::LoadSpawnGroupTemplates()
 
 void ObjectMgr::LoadSpawnGroups()
 {
+    if (RejectIfSealed("LoadSpawnGroups"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     // Reset prior state for hot-reload support
@@ -8936,6 +9187,9 @@ void ObjectMgr::LoadSpawnGroups()
 
 void ObjectMgr::OnDeleteSpawnData(SpawnData const* data)
 {
+    if (RejectIfSealed("OnDeleteSpawnData"))
+        return;
+
     auto templateIt = _spawnGroupDataStore.find(data->spawnGroupId);
     ASSERT(templateIt != _spawnGroupDataStore.end(), "Spawn data is being deleted and has invalid spawn group index {}!", data->spawnGroupId);
     if (templateIt->second.flags & SPAWNGROUP_FLAG_SYSTEM)
@@ -8954,6 +9208,9 @@ void ObjectMgr::OnDeleteSpawnData(SpawnData const* data)
 
 void ObjectMgr::LoadQuestRelationsHelper(QuestRelations& map, std::string const& table, bool starter, bool go)
 {
+    if (RejectIfSealed("LoadQuestRelationsHelper"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     map.clear();                                            // need for reload case
@@ -9055,6 +9312,9 @@ void ObjectMgr::LoadCreatureQuestEnders()
 
 void ObjectMgr::LoadReservedPlayerNamesDB()
 {
+    if (RejectIfSealed("LoadReservedPlayerNamesDB"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _reservedNamesStore.clear();                                // need for reload case
@@ -9093,6 +9353,9 @@ void ObjectMgr::LoadReservedPlayerNamesDB()
 
 void ObjectMgr::LoadReservedPlayerNamesDBC()
 {
+    if (RejectIfSealed("LoadReservedPlayerNamesDBC"))
+        return;
+
     if (!sWorld->getBoolConfig(CONFIG_STRICT_NAMES_RESERVED))
     {
         LOG_WARN("server.loading", ">> Loaded 0 reserved names from DBC. Config option disabled.");
@@ -9138,6 +9401,9 @@ bool ObjectMgr::IsReservedName(std::string_view name) const
 
 void ObjectMgr::AddReservedPlayerName(std::string const& name)
 {
+    if (RejectIfSealed("AddReservedPlayerName"))
+        return;
+
     if (!IsReservedName(name))
     {
         std::wstring wstr;
@@ -9158,6 +9424,9 @@ void ObjectMgr::AddReservedPlayerName(std::string const& name)
 
 void ObjectMgr::LoadProfanityNamesFromDB()
 {
+    if (RejectIfSealed("LoadProfanityNamesFromDB"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _profanityNamesStore.clear();                                // need for reload case
@@ -9196,6 +9465,9 @@ void ObjectMgr::LoadProfanityNamesFromDB()
 
 void ObjectMgr::LoadProfanityNamesFromDBC()
 {
+    if (RejectIfSealed("LoadProfanityNamesFromDBC"))
+        return;
+
     if (!sWorld->getBoolConfig(CONFIG_STRICT_NAMES_PROFANITY))
     {
         LOG_WARN("server.loading", ">> Loaded 0 profanity names from DBC. Config option disabled.");
@@ -9241,6 +9513,9 @@ bool ObjectMgr::IsProfanityName(std::string_view name) const
 
 void ObjectMgr::AddProfanityPlayerName(std::string const& name)
 {
+    if (RejectIfSealed("AddProfanityPlayerName"))
+        return;
+
     if (!IsProfanityName(name))
     {
         std::wstring wstr;
@@ -9261,6 +9536,9 @@ void ObjectMgr::AddProfanityPlayerName(std::string const& name)
 
 void ObjectMgr::LoadChatFilter()
 {
+    if (RejectIfSealed("LoadChatFilter"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _chatFilterAutomaton.reset();                               // need for reload case
@@ -9515,6 +9793,9 @@ PetNameInvalidReason ObjectMgr::CheckPetName(std::string_view name)
 
 void ObjectMgr::LoadGameObjectForQuests()
 {
+    if (RejectIfSealed("LoadGameObjectForQuests"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     if (GetGameObjectTemplates()->empty())
@@ -9588,6 +9869,9 @@ void ObjectMgr::LoadGameObjectForQuests()
 
 bool ObjectMgr::LoadModuleStrings()
 {
+    if (RejectIfSealed("LoadModuleStrings"))
+        return false;
+
     uint32 oldMSTime = getMSTime();
 
     _moduleStringStore.clear(); // for reload case
@@ -9620,6 +9904,9 @@ bool ObjectMgr::LoadModuleStrings()
 
 bool ObjectMgr::LoadModuleStringsLocale()
 {
+    if (RejectIfSealed("LoadModuleStringsLocale"))
+        return false;
+
     uint32 oldMSTime = getMSTime();
 
     QueryResult result = WorldDatabase.Query("SELECT module, id, locale, string FROM module_string_locale");
@@ -9680,6 +9967,9 @@ std::string const* ObjectMgr::GetModuleString(std::string module, uint32 id, Loc
 
 bool ObjectMgr::LoadAcoreStrings()
 {
+    if (RejectIfSealed("LoadAcoreStrings"))
+        return false;
+
     uint32 oldMSTime = getMSTime();
 
     _acoreStringStore.clear(); // for reload case
@@ -9758,6 +10048,9 @@ std::string ObjectMgr::GetAcoreString(uint32 entry, LocaleConstant locale) const
 
 void ObjectMgr::LoadFishingBaseSkillLevel()
 {
+    if (RejectIfSealed("LoadFishingBaseSkillLevel"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _fishingBaseForAreaStore.clear();                            // for reload case
@@ -9796,6 +10089,9 @@ void ObjectMgr::LoadFishingBaseSkillLevel()
 
 void ObjectMgr::ChangeFishingBaseSkillLevel(uint32 entry, int32 skill)
 {
+    if (RejectIfSealed("ChangeFishingBaseSkillLevel"))
+        return;
+
     AreaTableEntry const* fArea = sAreaTableStore.LookupEntry(entry);
     if (!fArea)
     {
@@ -9898,6 +10194,9 @@ SkillRangeType GetSkillRangeType(SkillRaceClassInfoEntry const* rcEntry)
 
 void ObjectMgr::LoadGameTele()
 {
+    if (RejectIfSealed("LoadGameTele"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _gameTeleStore.clear();                                  // for reload case
@@ -9977,6 +10276,9 @@ GameTele const* ObjectMgr::GetGameTele(std::string_view name, bool exactSearch) 
 
 bool ObjectMgr::AddGameTele(GameTele& tele)
 {
+    if (RejectIfSealed("AddGameTele"))
+        return false;
+
     // find max id
     uint32 new_id = 0;
     for (GameTeleContainer::const_iterator itr = _gameTeleStore.begin(); itr != _gameTeleStore.end(); ++itr)
@@ -10010,6 +10312,9 @@ bool ObjectMgr::AddGameTele(GameTele& tele)
 
 bool ObjectMgr::DeleteGameTele(std::string_view name)
 {
+    if (RejectIfSealed("DeleteGameTele"))
+        return false;
+
     // explicit name case
     std::wstring wname;
     if (!Utf8toWStr(name, wname))
@@ -10038,6 +10343,9 @@ bool ObjectMgr::DeleteGameTele(std::string_view name)
 
 void ObjectMgr::LoadMailLevelRewards()
 {
+    if (RejectIfSealed("LoadMailLevelRewards"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _mailLevelRewardStore.clear();                           // for reload case
@@ -10098,6 +10406,9 @@ void ObjectMgr::LoadMailLevelRewards()
 
 void ObjectMgr::LoadTrainers()
 {
+    if (RejectIfSealed("LoadTrainers"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     // For reload case
@@ -10227,6 +10538,9 @@ void ObjectMgr::LoadTrainers()
 
 void ObjectMgr::LoadCreatureDefaultTrainers()
 {
+    if (RejectIfSealed("LoadCreatureDefaultTrainers"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _creatureDefaultTrainers.clear();
@@ -10303,6 +10617,9 @@ int ObjectMgr::LoadReferenceVendor(int32 vendor, int32 item, std::set<uint32>* s
 
 void ObjectMgr::LoadVendors()
 {
+    if (RejectIfSealed("LoadVendors"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     // For reload case
@@ -10354,6 +10671,9 @@ void ObjectMgr::LoadVendors()
 
 void ObjectMgr::LoadGossipMenu()
 {
+    if (RejectIfSealed("LoadGossipMenu"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _gossipMenusStore.clear();
@@ -10391,6 +10711,9 @@ void ObjectMgr::LoadGossipMenu()
 
 void ObjectMgr::LoadGossipMenuItems()
 {
+    if (RejectIfSealed("LoadGossipMenuItems"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _gossipMenuItemsStore.clear();
@@ -10485,6 +10808,9 @@ void ObjectMgr::LoadGossipMenuItems()
 
 void ObjectMgr::AddVendorItem(uint32 entry, uint32 item, uint32 maxcount, uint32 incrtime, uint32 extendedCost, bool persist /*= true*/)
 {
+    if (RejectIfSealed("AddVendorItem"))
+        return;
+
     VendorItemData& vList = _cacheVendorItemStore[entry];
     vList.AddItem(item, maxcount, incrtime, extendedCost);
 
@@ -10504,6 +10830,9 @@ void ObjectMgr::AddVendorItem(uint32 entry, uint32 item, uint32 maxcount, uint32
 
 bool ObjectMgr::RemoveVendorItem(uint32 entry, uint32 item, bool persist /*= true*/)
 {
+    if (RejectIfSealed("RemoveVendorItem"))
+        return false;
+
     CacheVendorItemContainer::iterator  iter = _cacheVendorItemStore.find(entry);
     if (iter == _cacheVendorItemStore.end())
         return false;
@@ -10682,6 +11011,9 @@ uint32 ObjectMgr::GetScriptId(std::string const& name)
 
 void ObjectMgr::LoadBroadcastTexts()
 {
+    if (RejectIfSealed("LoadBroadcastTexts"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     _broadcastTextStore.clear(); // for reload case
@@ -10767,6 +11099,9 @@ void ObjectMgr::LoadBroadcastTexts()
 
 void ObjectMgr::LoadBroadcastTextLocales()
 {
+    if (RejectIfSealed("LoadBroadcastTextLocales"))
+        return;
+
     uint32 oldMSTime = getMSTime();
 
     //                                               0   1       2         3

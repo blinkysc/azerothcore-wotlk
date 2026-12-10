@@ -309,6 +309,7 @@ private:
 
     // CLI command holder to be thread safe
     LockedQueue<CliCommandHolder*> _cliCmdQueue;
+    std::atomic<bool> _forceGameEventUpdate{ false };
 
     // next daily quests and random bg reset time
     Seconds _nextDailyQuestReset;

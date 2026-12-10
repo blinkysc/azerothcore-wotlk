@@ -45,6 +45,7 @@
 #include "Player.h"
 #include "QueryHolder.h"
 #include "Realm.h"
+#include "RefCountedPacketBuf.h"
 #include "ScriptMgr.h"
 #include "SocialMgr.h"
 #include "TC9Sidecar.h"
@@ -313,6 +314,17 @@ ObjectGuid::LowType WorldSession::GetGuidLow() const
 /// Send a packet to the client
 void WorldSession::SendPacket(WorldPacket const* packet)
 {
+    SendPacketInternal(packet, nullptr);
+}
+
+void WorldSession::SendPacket(WorldPacket const* packet, RefCountedPacketBufPtr const& sharedBuf)
+{
+    SendPacketInternal(packet, &sharedBuf);
+}
+
+void WorldSession::SendPacketInternal(WorldPacket const* packet, RefCountedPacketBufPtr const* sharedBuf)
+{
+    ASSERT(packet);
     sScriptMgr->OnPacketSent(this, *packet);
 
     if (!m_Socket)
@@ -355,11 +367,12 @@ void WorldSession::SendPacket(WorldPacket const* packet)
 #endif                                                      // !ACORE_DEBUG
 
     if (!sScriptMgr->CanPacketSend(this, *packet))
-    {
         return;
-    }
 
-    m_Socket->SendPacket(*packet);
+    if (sharedBuf && *sharedBuf)
+        m_Socket->SendPacket(*sharedBuf);
+    else
+        m_Socket->SendPacket(*packet);
 }
 
 /// Add an incoming packet to the queue
@@ -1500,9 +1513,18 @@ void WorldSession::SetPlayer(Player* player)
 {
     _player = player;
 
+    if (!_player)
+        SetSocketInWorld(false);
+
     // set m_GUID that can be used while player loggined and later until m_playerRecentlyLogout not reset
     if (_player)
         m_GUIDLow = _player->GetGUID().GetCounter();
+}
+
+void WorldSession::SetSocketInWorld(bool inWorld)
+{
+    if (m_Socket)
+        m_Socket->SetInWorld(inWorld);
 }
 
 void WorldSession::ProcessQueryCallbacks()

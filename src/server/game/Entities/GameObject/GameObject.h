@@ -200,7 +200,7 @@ public:
                (m_respawnTime == 0 && m_spawnedByDefault);
     }
     [[nodiscard]] bool isSpawnedByDefault() const { return m_spawnedByDefault; }
-    void SetSpawnedByDefault(bool b) { m_spawnedByDefault = b; }
+    void SetSpawnedByDefault(bool b);
     [[nodiscard]] uint32 GetRespawnDelay() const { return m_respawnDelayTime; }
     void Refresh();
     void DespawnOrUnsummon(Milliseconds delay = 0ms, Seconds forcedRespawnTime = 0s);
@@ -215,6 +215,9 @@ public:
     [[nodiscard]] uint8 GetGoAnimProgress() const { return GetByteValue(GAMEOBJECT_BYTES_1, 3); }
     void SetGoAnimProgress(uint8 animprogress) { SetByteValue(GAMEOBJECT_BYTES_1, 3, animprogress); }
     static void SetGoArtKit(uint8 artkit, GameObject* go, ObjectGuid::LowType lowguid = 0);
+    static void SetRuntimeArtKitOverride(ObjectGuid::LowType spawnId, uint8 artkit);
+    static bool TryGetRuntimeArtKitOverride(ObjectGuid::LowType spawnId, uint8& artkit);
+    static void ClearRuntimeArtKitOverride(ObjectGuid::LowType spawnId);
 
     void SetPhaseMask(uint32 newPhaseMask, bool update) override;
     void EnableCollision(bool enable);

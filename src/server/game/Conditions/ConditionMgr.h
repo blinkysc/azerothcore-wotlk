@@ -21,6 +21,7 @@
 #include "Define.h"
 #include <list>
 #include <map>
+#include <unordered_set>
 
 class Player;
 class Unit;
@@ -272,6 +273,7 @@ public:
     ConditionList GetConditionsForVehicleSpell(uint32 creatureId, uint32 spellId);
     ConditionList GetConditionsForNpcVendorEvent(uint32 creatureId, uint32 itemId);
     ConditionList GetConditionsForObjectVisibility(WorldObject const* object) const;
+    [[nodiscard]] bool HasObjectVisibilityConditions(uint32 entry, bool isGameObject) const;
 
 private:
     bool isSourceTypeValid(Condition* cond);
@@ -291,6 +293,7 @@ private:
     NpcVendorConditionContainer        NpcVendorConditionContainerStore;
     SmartEventConditionContainer       SmartEventConditionStore;
     ObjectVisibilityConditionContainer ObjectVisibilityConditionStore;
+    std::unordered_set<uint64>         _objectVisibilityConditionEntries;
 };
 
 #define sConditionMgr ConditionMgr::instance()

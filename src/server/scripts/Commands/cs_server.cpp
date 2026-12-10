@@ -15,6 +15,7 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "AsyncPathingPool.h"
 #include "Chat.h"
 #include "CommandScript.h"
 #include "Common.h"
@@ -28,9 +29,11 @@
 #include "RBAC.h"
 #include "Realm.h"
 #include "ScriptMgr.h"
+#include "StageHistogram.h"
 #include "StringConvert.h"
 #include "Timer.h"
 #include "UpdateTime.h"
+#include "Util.h"
 #include "VMapFactory.h"
 #include "VMapMgr2.h"
 #include "WorldSessionMgr.h"
@@ -91,6 +94,7 @@ public:
             { "idleshutdown", serverIdleShutdownCommandTable },
             { "info",         HandleServerInfoCommand,           rbac::RBAC_PERM_COMMAND_SERVER_INFO,     Console::Yes },
             { "motd",         HandleServerMotdCommand,           rbac::RBAC_PERM_COMMAND_SERVER_MOTD,     Console::Yes },
+            { "perf",         HandleServerPerfCommand,           SEC_ADMINISTRATOR,                       Console::Yes },
             { "restart",      serverRestartCommandTable },
             { "shutdown",     serverShutdownCommandTable },
             { "set",          serverSetCommandTable }
@@ -350,6 +354,57 @@ public:
             handler->PSendSysMessage(LANG_GENERIC_TWO_CURLIES_WITH_COLON, GetNameByLocaleConstant(LocaleConstant(i)), sMotdMgr->GetMotd(LocaleConstant(i)));
         }
 
+        return true;
+    }
+
+    static bool HandleServerPerfCommand(ChatHandler* handler, Optional<std::string> arg)
+    {
+        bool const doReset = arg && StringEqualI(*arg, "reset");
+        bool const wantJson = arg && StringEqualI(*arg, "json");
+
+        if (arg && !doReset && !wantJson)
+        {
+            handler->SendErrorMessage("Usage: .server perf [reset|json]");
+            return false;
+        }
+
+        if (doReset)
+        {
+            TickStageProfile discarded;
+            sMapMgr->CollectTickProfiles(discarded, true);
+            sWorldUpdateTime.ResetStageProfile();
+            sAsyncPathingPool->ResetMetrics();
+            handler->SendSysMessage("Tick profiler histograms and async pathing metrics reset.");
+            return true;
+        }
+
+        TickStageProfile combined = sWorldUpdateTime.GetStageProfileSnapshot();
+        sMapMgr->CollectTickProfiles(combined, false);
+
+        uint64 const pathEnqueued = sAsyncPathingPool->GetEnqueuedCount();
+        uint64 const pathCompleted = sAsyncPathingPool->GetCompletedCount();
+        uint64 const pathDropped = sAsyncPathingPool->GetDroppedQueueFullCount();
+        std::size_t const pathPending = sAsyncPathingPool->GetPendingCount();
+        uint32 const pathWorkers = sAsyncPathingPool->GetWorkerCount();
+
+        if (wantJson)
+        {
+            std::string json = combined.FormatJson();
+            if (!json.empty() && json.back() == '}')
+            {
+                json.pop_back();
+                json += Acore::StringFormat(
+                    ",\"async_pathing\":{{\"workers\":{},\"pending\":{},\"enqueued\":{},\"completed\":{},\"dropped\":{}}}}}",
+                    pathWorkers, pathPending, pathEnqueued, pathCompleted, pathDropped);
+            }
+
+            handler->SendSysMessage(json);
+            return true;
+        }
+
+        handler->SendSysMessage(combined.FormatText());
+        handler->PSendSysMessage("AsyncPathingPool: workers={}, pending={}, enqueued={}, completed={}, dropped={}",
+            pathWorkers, pathPending, pathEnqueued, pathCompleted, pathDropped);
         return true;
     }
 

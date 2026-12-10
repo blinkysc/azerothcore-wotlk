@@ -20,14 +20,18 @@
 
 #include "Common.h"
 #include "ObjectGuid.h"
+#include "OpenAddressedGuidMap.h"
 #include <memory>
-#include <unordered_map>
 
 class Player;
 class WorldObject;
 
-typedef std::unordered_map<ObjectGuid, WorldObject*> VisibleWorldObjectsMap;
-typedef std::unordered_map<ObjectGuid, Player*> VisiblePlayersMap;
+// Flat open-addressed visibility maps.
+// Iterator invalidation: insert/emplace/rehash invalidate all iterators and references;
+// erase(itr) invalidates iterators at and after the erased position and returns the next valid
+// iterator (forward loops must use `itr = container.erase(itr)` and must not mutate during range-for).
+typedef OpenAddressedGuidMap<WorldObject*> VisibleWorldObjectsMap;
+typedef OpenAddressedGuidMap<Player*> VisiblePlayersMap;
 
 // Class that manages the visibility containers of a worldobject
 class ObjectVisibilityContainer
