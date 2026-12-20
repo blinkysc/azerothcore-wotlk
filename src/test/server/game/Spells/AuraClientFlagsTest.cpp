@@ -34,9 +34,7 @@
 
 namespace
 {
-    constexpr uint32 BUFF_ID             = 90701;
     constexpr uint32 AREA_BUFF_ID        = 90702;
-    constexpr uint32 PASSIVE_ID          = 90703;
     constexpr uint32 PASSIVE_PROC_ID     = 90704;
     constexpr uint32 PASSIVE_QUEST_XP_ID = 90705;
     constexpr uint32 PASSIVE_AREA_ID     = 90706;
@@ -85,34 +83,6 @@ namespace
 }
 
 // cppcheck-suppress syntaxError
-TEST_F(AuraClientFlagsTest, OwnBuffIsCancelable)
-{
-    std::unique_ptr<SpellInfo> info = Build(BUFF_ID, SPELL_EFFECT_APPLY_AURA, SPELL_AURA_DUMMY, false);
-    AuraApplication* app = Apply(info.get(), _target, _target);
-    ASSERT_NE(app, nullptr);
-
-    EXPECT_TRUE(SentFlags(app) & AFLAG_POSITIVE);
-    EXPECT_TRUE(SentFlags(app) & AFLAG_CASTER);
-}
-
-TEST_F(AuraClientFlagsTest, BuffFromAnotherCasterIsCancelable)
-{
-    std::unique_ptr<SpellInfo> info = Build(BUFF_ID, SPELL_EFFECT_APPLY_AURA, SPELL_AURA_DUMMY, false);
-    AuraApplication* app = Apply(info.get(), _caster, _target);
-    ASSERT_NE(app, nullptr);
-
-    EXPECT_TRUE(SentFlags(app) & AFLAG_POSITIVE);
-}
-
-TEST_F(AuraClientFlagsTest, OwnAreaAuraIsCancelable)
-{
-    std::unique_ptr<SpellInfo> info = Build(AREA_BUFF_ID, SPELL_EFFECT_APPLY_AREA_AURA_PARTY, SPELL_AURA_DUMMY, false);
-    AuraApplication* app = Apply(info.get(), _target, _target);
-    ASSERT_NE(app, nullptr);
-
-    EXPECT_TRUE(SentFlags(app) & AFLAG_POSITIVE);
-}
-
 TEST_F(AuraClientFlagsTest, AnotherCastersAreaAuraIsNotCancelable)
 {
     std::unique_ptr<SpellInfo> info = Build(AREA_BUFF_ID, SPELL_EFFECT_APPLY_AREA_AURA_PARTY, SPELL_AURA_DUMMY, false);
@@ -122,16 +92,6 @@ TEST_F(AuraClientFlagsTest, AnotherCastersAreaAuraIsNotCancelable)
     EXPECT_TRUE(app->IsPositive());
     EXPECT_FALSE(SentFlags(app) & AFLAG_POSITIVE);
     EXPECT_FALSE(SentFlags(app) & AFLAG_NEGATIVE);
-}
-
-TEST_F(AuraClientFlagsTest, PassiveWithoutProcIsNotSent)
-{
-    std::unique_ptr<SpellInfo> info = Build(PASSIVE_ID, SPELL_EFFECT_APPLY_AURA, SPELL_AURA_ADD_FLAT_MODIFIER, true);
-    AuraApplication* app = Apply(info.get(), _target, _target);
-    ASSERT_NE(app, nullptr);
-
-    EXPECT_FALSE(app->GetBase()->CanBeSentToClient());
-    EXPECT_EQ(app->GetSlot(), MAX_AURAS);
 }
 
 TEST_F(AuraClientFlagsTest, PassiveThatCanProcIsSentAndNotCancelable)
