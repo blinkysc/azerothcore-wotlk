@@ -17,7 +17,7 @@
 
 /**
 * @file main.cpp
-* @brief Authentication Server main program
+* @brief Authentication Server main program (ci-bench warm)
 *
 * This file contains the main program for the
 * authentication server
