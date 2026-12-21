@@ -91,7 +91,7 @@ jobs:
     name: e2e (native / ${{ inputs.scope || 'full' }} / ${{ matrix.shard }})
     # github.repository is the base repo on pull_request, so fork PRs still run here.
     # This only skips the job inside a fork's own CI.
-    if: github.repository == 'azerothcore/azerothcore-wotlk'
+    if: (github.repository == 'azerothcore/azerothcore-wotlk' || github.repository == 'blinkysc/azerothcore-wotlk')
     # Artifact path (PR nopch): ubuntu-24.04 to match the uploaded binaries.
     # Dispatch (no artifact): optional self-hosted via E2E_RUNS_ON.
     # Ephemeral runners only: MySQL grants persist accounts, and Stop servers

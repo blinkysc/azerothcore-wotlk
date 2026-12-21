@@ -52,7 +52,7 @@ jobs:
   build-e2e:
     name: ubuntu-24.04-clang-18-nopch
     runs-on: ubuntu-24.04
-    if: github.repository == 'azerothcore/azerothcore-wotlk' && !github.event.pull_request.draft
+    if: (github.repository == 'azerothcore/azerothcore-wotlk' || github.repository == 'blinkysc/azerothcore-wotlk') && !github.event.pull_request.draft
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/linux-build
@@ -86,7 +86,7 @@ jobs:
               CXX: clang++-21
     runs-on: ${{ matrix.os }}
     name: ${{ matrix.os }}-${{ matrix.compiler.CC }}-nopch
-    if: github.repository == 'azerothcore/azerothcore-wotlk' && !github.event.pull_request.draft
+    if: (github.repository == 'azerothcore/azerothcore-wotlk' || github.repository == 'blinkysc/azerothcore-wotlk') && !github.event.pull_request.draft
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/linux-build
@@ -101,7 +101,7 @@ jobs:
     # Official PR, master push, and dispatch. Master re-runs full so flakes
     # and merge-base drift show up after squash, not only on the PR head.
     if: |
-      github.repository == 'azerothcore/azerothcore-wotlk'
+      (github.repository == 'azerothcore/azerothcore-wotlk' || github.repository == 'blinkysc/azerothcore-wotlk')
       && !github.event.pull_request.draft
       && needs.build-e2e.result == 'success'
       && (
