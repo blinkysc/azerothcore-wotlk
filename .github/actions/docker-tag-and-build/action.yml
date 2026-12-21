@@ -36,7 +36,9 @@ runs:
         file: ${{ inputs.dockerfile }}
         push: ${{ inputs.push }}
         tags: ${{ steps.meta.outputs.tags }}
-        target:  ${{ inputs.component-name }}
+        target: ${{ inputs.component-name }}
+        cache-from: type=gha,scope=${{ inputs.dockerfile == 'apps/docker/Dockerfile' && 'docker-core' || inputs.component-name }}
+        cache-to: type=gha,mode=max,scope=${{ inputs.dockerfile == 'apps/docker/Dockerfile' && 'docker-core' || inputs.component-name }}
         build-args: |
           USER_ID=1000
           GROUP_ID=1000

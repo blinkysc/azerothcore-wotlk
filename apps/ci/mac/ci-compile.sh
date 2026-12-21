@@ -3,9 +3,9 @@
 export OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)
 
 export CCACHE_CPP2=true
-export CCACHE_MAXSIZE='500M'
+export CCACHE_MAXSIZE='5G'
 export CCACHE_COMPRESS=1
-export CCACHE_COMPRESSLEVEL=9
+export CCACHE_COMPRESSLEVEL=1
 ccache -s
 
 cd var/build/obj
@@ -21,7 +21,13 @@ if [ ! -d "$mysql_include_path" ]; then
     mysql_lib_path=$base_dir/lib/libmysqlclient.dylib
 fi
 
+GENERATOR_ARGS=()
+if command -v ninja >/dev/null 2>&1; then
+    GENERATOR_ARGS=(-G Ninja)
+fi
+
 time cmake ../../../ \
+"${GENERATOR_ARGS[@]}" \
 -DTOOLS=1 \
 -DBUILD_TESTING=1 \
 -DSCRIPTS=static \
@@ -42,6 +48,6 @@ time cmake ../../../ \
 -DUSE_COREPCH=0 \
 ;
 
-time make -j $(($(sysctl -n hw.ncpu ) + 2))
+time cmake --build . -j $(($(sysctl -n hw.ncpu ) + 2))
 
 ccache -s

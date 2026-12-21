@@ -4,7 +4,7 @@
 #       uploads binaries; this workflow is called with artifact_run_id, scope=full.
 #   Dispatch: compile via linux-build, or nopch-build -f scope=smoke|full.
 #
-#   scope=full with packages=./... runs as three shards, each on its own realm
+#   scope=full with packages=./... runs as six shards, each on its own realm
 #   (see Run go e2e). Any other scope or package list runs as one job.
 #
 # Triggers: workflow_call (from nopch-build) | workflow_dispatch
@@ -91,7 +91,7 @@ jobs:
     name: e2e (native / ${{ inputs.scope || 'full' }} / ${{ matrix.shard }})
     # github.repository is the base repo on pull_request, so fork PRs still run here.
     # This only skips the job inside a fork's own CI.
-    if: github.repository == 'azerothcore/azerothcore-wotlk'
+    if: (github.repository == 'azerothcore/azerothcore-wotlk' || github.repository == 'blinkysc/azerothcore-wotlk')
     # Artifact path (PR nopch): ubuntu-24.04 to match the uploaded binaries.
     # Dispatch (no artifact): optional self-hosted via E2E_RUNS_ON.
     # Ephemeral runners only: MySQL grants persist accounts, and Stop servers
@@ -103,7 +103,7 @@ jobs:
       # A failure in one shard should not hide the results of the others.
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON((inputs.scope || 'full') == 'full' && (inputs.packages || './...') == './...' && '["ulduar","raids","rest"]' || '["all"]') }}
+        shard: ${{ fromJSON((inputs.scope || 'full') == 'full' && (inputs.packages || './...') == './...' && '["ulduar-1","ulduar-2","toc","raids-loot","rest-1","rest-2"]' || '["all"]') }}
     steps:
       - name: Free disk
         run: |
@@ -165,8 +165,22 @@ jobs:
           cp -a "${etc}/." env/dist/etc/
           ls -l env/dist/bin/authserver env/dist/bin/worldserver env/dist/etc
 
-      # Runtime only (no compile). install-deps starts MySQL in CI.
-      - name: Deps, empty DBs, client-data
+      - name: Resolve client-data version
+        id: client_data_ver
+        run: |
+          ver="$(sed -n 's/^[[:space:]]*local VERSION=//p' apps/installer/includes/functions.sh | head -n 1)"
+          echo "version=${ver:-unknown}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache client-data
+        id: client_data_cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/client-data-cache
+          key: client-data-${{ steps.client_data_ver.outputs.version }}
+
+      # Runtime only (no compile): install only the shared libs the prebuilt
+      # binaries need, tune MySQL for ephemeral CI imports, and populate data.
+      - name: Runtime deps, empty DBs, client-data
         if: ${{ inputs.artifact_run_id != '' }}
         env:
           MYSQL_ROOT_PASSWORD: root
@@ -174,9 +188,45 @@ jobs:
           DATAPATH: ${{ github.workspace }}/env/dist/data
         run: |
           set -euo pipefail
-          ./acore.sh install-deps
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -qq
+          runtime_pkgs=(
+            libboost-filesystem-dev
+            libboost-program-options-dev
+            libboost-iostreams-dev
+            libboost-regex-dev
+            libmysqlclient21
+            google-perftools
+            mysql-client
+          )
+          if ! command -v mysqld >/dev/null 2>&1; then
+            runtime_pkgs+=(mysql-server)
+          fi
+          sudo apt-get -y -qq -o Dpkg::Use-Pty=0 install --no-install-recommends "${runtime_pkgs[@]}"
+          if ldd env/dist/bin/worldserver env/dist/bin/authserver | grep -q 'not found'; then
+            echo '::error::missing shared library for downloaded binaries'
+            ldd env/dist/bin/worldserver env/dist/bin/authserver | grep 'not found'
+            exit 1
+          fi
+          sudo mkdir -p /etc/mysql/mysql.conf.d
+          sudo tee /etc/mysql/mysql.conf.d/99-ci-fast.cnf >/dev/null <<'EOF'
+          [mysqld]
+          skip-log-bin
+          innodb_flush_log_at_trx_commit = 0
+          innodb_doublewrite = 0
+          innodb_buffer_pool_size = 1G
+          innodb_log_buffer_size = 64M
+          sync_binlog = 0
+          EOF
+          sudo systemctl enable mysql.service
+          sudo systemctl restart mysql.service
           ./acore.sh setup-db
-          ./acore.sh client-data
+          cache_dir="${RUNNER_TEMP}/client-data-cache"
+          if [[ "${{ steps.client_data_cache.outputs.cache-hit }}" != "true" ]]; then
+            DATAPATH="$cache_dir" ./acore.sh client-data
+          fi
+          mkdir -p "${DATAPATH}"
+          cp -afl "${cache_dir}/." "${DATAPATH}/" 2>/dev/null || cp -af "${cache_dir}/." "${DATAPATH}/"
           echo "AC_DATA_DIR=${DATAPATH}" >> "$GITHUB_ENV"
         timeout-minutes: 30
 
@@ -196,7 +246,12 @@ jobs:
           DATAPATH: ${{ github.workspace }}/env/dist/data
         run: |
           set -euo pipefail
-          ./acore.sh client-data
+          cache_dir="${RUNNER_TEMP}/client-data-cache"
+          if [[ "${{ steps.client_data_cache.outputs.cache-hit }}" != "true" ]]; then
+            DATAPATH="$cache_dir" ./acore.sh client-data
+          fi
+          mkdir -p "${DATAPATH}"
+          cp -afl "${cache_dir}/." "${DATAPATH}/" 2>/dev/null || cp -af "${cache_dir}/." "${DATAPATH}/"
           echo "AC_DATA_DIR=${DATAPATH}" >> "$GITHUB_ENV"
         timeout-minutes: 30
 
@@ -408,31 +463,69 @@ jobs:
             if [[ -n "${E2E_TAGS_FILTER}" ]]; then
               export E2E_TAGS="${E2E_TAGS_FILTER}"
             fi
-            # Shards are balanced by measured package runtime (~13m each). Packages
-            # not named here run in "rest", so new suites need no change.
+            # Shards are balanced across six realms (~6-7m each). Ulduar tests and
+            # unclaimed packages are split dynamically by parity so newly added
+            # tests/suites are always covered without updating this workflow.
             ulduar=(./suites/instances/northrend/ulduar)
-            raids=(
+            toc=(
               ./suites/instances/northrend/trial_of_the_crusader
               ./suites/instances/trial_of_the_crusader
+            )
+            raids_loot=(
               ./suites/instances/classic/onyxias_lair
               ./suites/social/loot
             )
+            run_ulduar_half() {
+              local rem="$1" i=0
+              local all_tests=() selected=()
+              mapfile -t all_tests < <(go test -tags=e2e -list '^Test' "${ulduar[@]}" | grep '^Test')
+              for t in "${all_tests[@]}"; do
+                if (( i % 2 == rem )); then
+                  selected+=("$t")
+                fi
+                i=$((i + 1))
+              done
+              (( ${#selected[@]} > 0 )) || { echo "::error::no tests selected for shard ${E2E_SHARD}"; exit 1; }
+              local pattern
+              pattern="$(IFS='|'; printf '%s' "${selected[*]}")"
+              run_go_test -run "^(${pattern})$" "${ulduar[@]}"
+            }
+            run_rest_half() {
+              local rem="$1" i=0
+              local claimed rest=() selected=()
+              claimed="$(go list -tags=e2e "${ulduar[@]}" "${toc[@]}" "${raids_loot[@]}")"
+              mapfile -t rest < <(go list -tags=e2e ./... | grep -vxF -f <(printf '%s\n' "${claimed}"))
+              for pkg in "${rest[@]}"; do
+                if (( i % 2 == rem )); then
+                  selected+=("$pkg")
+                fi
+                i=$((i + 1))
+              done
+              (( ${#selected[@]} > 0 )) || { echo "::error::no packages left for shard ${E2E_SHARD}"; exit 1; }
+              run_go_test "${selected[@]}"
+            }
             case "${E2E_SHARD}" in
               all)
                 # shellcheck disable=SC2086
                 run_go_test ${packages_raw}
                 ;;
-              ulduar)
-                run_go_test "${ulduar[@]}"
+              ulduar-1)
+                run_ulduar_half 0
                 ;;
-              raids)
-                run_go_test "${raids[@]}"
+              ulduar-2)
+                run_ulduar_half 1
                 ;;
-              rest)
-                claimed="$(go list -tags=e2e "${ulduar[@]}" "${raids[@]}")"
-                mapfile -t rest < <(go list -tags=e2e ./... | grep -vxF -f <(printf '%s\n' "${claimed}"))
-                (( ${#rest[@]} > 0 )) || { echo '::error::no packages left for shard rest'; exit 1; }
-                run_go_test "${rest[@]}"
+              toc)
+                run_go_test "${toc[@]}"
+                ;;
+              raids-loot)
+                run_go_test "${raids_loot[@]}"
+                ;;
+              rest-1)
+                run_rest_half 0
+                ;;
+              rest-2)
+                run_rest_half 1
                 ;;
               *)
                 echo "unknown shard: ${E2E_SHARD}"

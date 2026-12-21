@@ -58,13 +58,13 @@ ARG CCACHE_DIR="/ccache"
 ARG CCACHE_MAXSIZE="1000MB"
 ARG CCACHE_SLOPPINESS="pch_defines,time_macros,include_file_mtime"
 ARG CCACHE_COMPRESS=""
-ARG CCACHE_COMPRESSLEVEL="9"
+ARG CCACHE_COMPRESSLEVEL="1"
 ARG CCACHE_COMPILERCHECK="content"
 ARG CCACHE_LOGFILE=""
 
 RUN apt-get update                                                     \
     && apt-get install -y --no-install-recommends                         \
-        build-essential ccache libtool cmake-data ninja-build cmake clang    \
+        build-essential ccache libtool cmake-data ninja-build cmake clang lld \
         git lsb-base curl unzip default-mysql-client openssl                  \
         default-libmysqlclient-dev libboost-all-dev libssl-dev libmysql++-dev \
         libreadline-dev zlib1g-dev libbz2-dev libncurses5-dev liblzma-dev  \
@@ -101,6 +101,8 @@ RUN --mount=type=cache,target=/ccache,sharing=locked \
        -DCMAKE_C_COMPILER="clang"                      \
        -DCMAKE_CXX_COMPILER_LAUNCHER="ccache"          \
        -DCMAKE_C_COMPILER_LAUNCHER="ccache"            \
+       -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld"         \
+       -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"      \
        -DBoost_USE_STATIC_LIBS="ON"                    \
     && cmake --build . --config "$CTYPE" -j $(($(nproc) + 1)) \
     && cmake --install . --config "$CTYPE"

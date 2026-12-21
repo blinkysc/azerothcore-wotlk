@@ -22,7 +22,7 @@ jobs:
   triage:
     runs-on: ubuntu-latest
     name: C++
-    if: github.repository == 'azerothcore/azerothcore-wotlk' && !github.event.pull_request.draft
+    if: (github.repository == 'azerothcore/azerothcore-wotlk' || github.repository == 'blinkysc/azerothcore-wotlk') && !github.event.pull_request.draft
     steps:
       - uses: actions/checkout@v7
       - name: Setup python
@@ -31,11 +31,26 @@ jobs:
           python-version: '3.10'
       - name: AzerothCore codestyle
         run: python ./apps/codestyle/codestyle-cpp.py
+      - name: Install cppcheck
+        id: cppcheck_install
+        run: |
+          sudo apt-get update -qq
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o Dpkg::Use-Pty=0 cppcheck
+          ver="$(cppcheck --version | awk '{print $2}')"
+          echo "ver=${ver:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Cache cppcheck build dir
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/cppcheck-build
+          key: cppcheck-${{ runner.os }}-${{ steps.cppcheck_install.outputs.ver }}-${{ hashFiles('.suppress.cppcheck') }}-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            cppcheck-${{ runner.os }}-${{ steps.cppcheck_install.outputs.ver }}-${{ hashFiles('.suppress.cppcheck') }}-${{ github.ref_name }}-
+            cppcheck-${{ runner.os }}-${{ steps.cppcheck_install.outputs.ver }}-${{ hashFiles('.suppress.cppcheck') }}-
       - name: C++ Advanced
         run: |
-          sudo apt update -y
-          sudo apt install -y cppcheck
-          cppcheck --force --inline-suppr --suppressions-list=./.suppress.cppcheck src/ --output-file=report.txt
+          mkdir -p "${RUNNER_TEMP}/cppcheck-build"
+          cppcheck -j"$(nproc)" --cppcheck-build-dir="${RUNNER_TEMP}/cppcheck-build" \
+            --force --inline-suppr --suppressions-list=./.suppress.cppcheck src/ --output-file=report.txt
 
           if [ -s report.txt ]; then  # if file is not empty
             cat report.txt
