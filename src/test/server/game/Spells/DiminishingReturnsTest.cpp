@@ -69,6 +69,10 @@ namespace
                 unit->RemoveAllAuras();
             _target->RemoveAllAuras();
 
+            // All test creatures share one template
+            if (_creatureTemplate)
+                _creatureTemplate->flags_extra = _creatureFlagsExtra;
+
             IntegrationTestFixture::TearDown();
         }
 
@@ -115,6 +119,8 @@ namespace
         TestPlayer* _caster = nullptr;
         TestPlayer* _target = nullptr;
         std::vector<Unit*> _targets;
+        CreatureTemplate* _creatureTemplate = nullptr;
+        uint32 _creatureFlagsExtra = 0;
     };
 }
 
@@ -148,8 +154,9 @@ TEST_F(DiminishingReturnsTest, ImmuneCastKeepsAnotherCastersAura)
 TEST_F(DiminishingReturnsTest, ImmuneTauntKeepsTheActiveTaunt)
 {
     TestCreature* creature = CreateTestCreature(90814, 90814, TEST_FACTION_HOSTILE_TO_ALL);
-    const_cast<CreatureTemplate*>(creature->GetCreatureTemplate())->flags_extra
-        |= CREATURE_FLAG_EXTRA_OBEYS_TAUNT_DIMINISHING_RETURNS;
+    _creatureTemplate = const_cast<CreatureTemplate*>(creature->GetCreatureTemplate());
+    _creatureFlagsExtra = _creatureTemplate->flags_extra;
+    _creatureTemplate->flags_extra |= CREATURE_FLAG_EXTRA_OBEYS_TAUNT_DIMINISHING_RETURNS;
     _targets.push_back(creature);
 
     Aura* aura = HitUntilImmune(creature, _taunt.get(), 4);
@@ -163,7 +170,7 @@ TEST_F(DiminishingReturnsTest, ImmuneTauntKeepsTheActiveTaunt)
     EXPECT_EQ(aura->GetDuration(), IN_MILLISECONDS);
 }
 
-// The damage of Intercept still hits, only the stun is immune
+// The cast goes on for Intercept's damage effect, only the stun is immune
 TEST_F(DiminishingReturnsTest, ImmuneStunWithDamageKeepsTheActiveStun)
 {
     Aura* aura = HitUntilImmune(_target, _intercept.get(), 3);
