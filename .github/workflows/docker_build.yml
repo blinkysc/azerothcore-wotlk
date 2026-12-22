@@ -168,10 +168,16 @@ jobs:
           echo "Resolved mysql:8.4 to ${MYSQL_DIGEST}"
 
           mkdir -p mysql-seed
+          # Disable binlogging and per-tx fsync during the initial import; the
+          # clean `docker stop` below flushes InnoDB cleanly before datadir capture.
           docker run -d --name acdb --network acnet \
             -e MYSQL_ROOT_PASSWORD=password \
             -v "$PWD/mysql-seed:/var/lib/mysql" \
-            "$MYSQL_REF" --skip-log-bin
+            "$MYSQL_REF" \
+            --skip-log-bin \
+            --innodb-flush-log-at-trx-commit=0 \
+            --innodb-doublewrite=0 \
+            --innodb-buffer-pool-size=1G
 
           # The plain mysql image has no built-in healthcheck; poll explicitly.
           # Poll over TCP from another container (same as dbimport connects): the

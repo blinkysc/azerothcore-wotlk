@@ -4,7 +4,7 @@
 #       uploads binaries; this workflow is called with artifact_run_id, scope=full.
 #   Dispatch: compile via linux-build, or nopch-build -f scope=smoke|full.
 #
-#   scope=full with packages=./... runs as three shards, each on its own realm
+#   scope=full with packages=./... runs as eighteen shards, each on its own realm
 #   (see Run go e2e). Any other scope or package list runs as one job.
 #
 # Triggers: workflow_call (from nopch-build) | workflow_dispatch
@@ -91,7 +91,7 @@ jobs:
     name: e2e (native / ${{ inputs.scope || 'full' }} / ${{ matrix.shard }})
     # github.repository is the base repo on pull_request, so fork PRs still run here.
     # This only skips the job inside a fork's own CI.
-    if: github.repository == 'azerothcore/azerothcore-wotlk'
+    if: (github.repository == 'azerothcore/azerothcore-wotlk' || github.repository == 'blinkysc/azerothcore-wotlk')
     # Artifact path (PR nopch): ubuntu-24.04 to match the uploaded binaries.
     # Dispatch (no artifact): optional self-hosted via E2E_RUNS_ON.
     # Ephemeral runners only: MySQL grants persist accounts, and Stop servers
@@ -103,11 +103,16 @@ jobs:
       # A failure in one shard should not hide the results of the others.
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON((inputs.scope || 'full') == 'full' && (inputs.packages || './...') == './...' && '["ulduar","raids","rest"]' || '["all"]') }}
+        shard: ${{ fromJSON((inputs.scope || 'full') == 'full' && (inputs.packages || './...') == './...' && '["ulduar-1","ulduar-2","ulduar-3","ulduar-4","ulduar-rest","toc-1","toc-2","toc-3","toc-4","spells-effects","spells-aura","spells-cast","raids","loot-quests","combat","rest-1","rest-2","rest-3"]' || '["all"]') }}
     steps:
       - name: Free disk
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc "$AGENT_TOOLSDIRECTORY" || true
+          avail_gb="$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')"
+          min_gb="${{ inputs.artifact_run_id != '' && 10 || 25 }}"
+          echo "Available disk on /: ${avail_gb}G (minimum needed: ${min_gb}G)"
+          if (( avail_gb < min_gb )); then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc "$AGENT_TOOLSDIRECTORY" || true
+          fi
           df -h
 
       - name: Checkout AzerothCore
@@ -165,8 +170,22 @@ jobs:
           cp -a "${etc}/." env/dist/etc/
           ls -l env/dist/bin/authserver env/dist/bin/worldserver env/dist/etc
 
-      # Runtime only (no compile). install-deps starts MySQL in CI.
-      - name: Deps, empty DBs, client-data
+      - name: Resolve client-data version
+        id: client_data_ver
+        run: |
+          ver="$(sed -n 's/^[[:space:]]*local VERSION=//p' apps/installer/includes/functions.sh | head -n 1)"
+          echo "version=${ver:-unknown}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache client-data
+        id: client_data_cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/client-data-cache
+          key: client-data-${{ steps.client_data_ver.outputs.version }}
+
+      # Runtime only (no compile): install only the shared libs the prebuilt
+      # binaries need, tune MySQL for ephemeral CI imports, and populate data.
+      - name: Runtime deps, empty DBs, client-data
         if: ${{ inputs.artifact_run_id != '' }}
         env:
           MYSQL_ROOT_PASSWORD: root
@@ -174,9 +193,45 @@ jobs:
           DATAPATH: ${{ github.workspace }}/env/dist/data
         run: |
           set -euo pipefail
-          ./acore.sh install-deps
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -qq
+          runtime_pkgs=(
+            libboost-filesystem-dev
+            libboost-program-options-dev
+            libboost-iostreams-dev
+            libboost-regex-dev
+            libmysqlclient21
+            google-perftools
+            mysql-client
+          )
+          if ! command -v mysqld >/dev/null 2>&1; then
+            runtime_pkgs+=(mysql-server)
+          fi
+          sudo apt-get -y -qq -o Dpkg::Use-Pty=0 install --no-install-recommends "${runtime_pkgs[@]}"
+          if ldd env/dist/bin/worldserver env/dist/bin/authserver | grep -q 'not found'; then
+            echo '::error::missing shared library for downloaded binaries'
+            ldd env/dist/bin/worldserver env/dist/bin/authserver | grep 'not found'
+            exit 1
+          fi
+          sudo mkdir -p /etc/mysql/mysql.conf.d
+          sudo tee /etc/mysql/mysql.conf.d/99-ci-fast.cnf >/dev/null <<'EOF'
+          [mysqld]
+          skip-log-bin
+          innodb_flush_log_at_trx_commit = 0
+          innodb_doublewrite = 0
+          innodb_buffer_pool_size = 1G
+          innodb_log_buffer_size = 64M
+          sync_binlog = 0
+          EOF
+          sudo systemctl enable mysql.service
+          sudo systemctl restart mysql.service
           ./acore.sh setup-db
-          ./acore.sh client-data
+          cache_dir="${RUNNER_TEMP}/client-data-cache"
+          if [[ "${{ steps.client_data_cache.outputs.cache-hit }}" != "true" ]]; then
+            DATAPATH="$cache_dir" ./acore.sh client-data
+          fi
+          mkdir -p "${DATAPATH}"
+          cp -afl "${cache_dir}/." "${DATAPATH}/" 2>/dev/null || cp -af "${cache_dir}/." "${DATAPATH}/"
           echo "AC_DATA_DIR=${DATAPATH}" >> "$GITHUB_ENV"
         timeout-minutes: 30
 
@@ -196,7 +251,12 @@ jobs:
           DATAPATH: ${{ github.workspace }}/env/dist/data
         run: |
           set -euo pipefail
-          ./acore.sh client-data
+          cache_dir="${RUNNER_TEMP}/client-data-cache"
+          if [[ "${{ steps.client_data_cache.outputs.cache-hit }}" != "true" ]]; then
+            DATAPATH="$cache_dir" ./acore.sh client-data
+          fi
+          mkdir -p "${DATAPATH}"
+          cp -afl "${cache_dir}/." "${DATAPATH}/" 2>/dev/null || cp -af "${cache_dir}/." "${DATAPATH}/"
           echo "AC_DATA_DIR=${DATAPATH}" >> "$GITHUB_ENV"
         timeout-minutes: 30
 
@@ -236,6 +296,35 @@ jobs:
           SQL
           mysql -h127.0.0.1 -uacore -pacore -e 'SELECT USER(), CURRENT_USER();' acore_auth
 
+      - name: Resolve MySQL version
+        id: mysql_ver
+        if: ${{ inputs.artifact_run_id != '' }}
+        run: |
+          ver="$(mysqld --version | awk '{print $3}')"
+          echo "ver=${ver:-unknown}" >> "$GITHUB_OUTPUT"
+
+      # Cache a pristine MySQL datadir seeded with data/sql/base + updates/db_*/
+      # (no pending_db_* PR files, no e2e test rows) so all shards skip repeating
+      # the full historical SQL import on startup while still applying pending SQL.
+      - name: Restore MySQL seed cache
+        id: mysql_seed_cache
+        if: ${{ inputs.artifact_run_id != '' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/mysql-seed
+          key: e2e-mysql-seed-${{ runner.os }}-${{ steps.mysql_ver.outputs.ver }}-${{ hashFiles('data/sql/base/**', 'data/sql/updates/db_*/**') }}
+
+      - name: Apply restored MySQL seed
+        if: ${{ inputs.artifact_run_id != '' && steps.mysql_seed_cache.outputs.cache-hit == 'true' }}
+        run: |
+          set -euo pipefail
+          sudo systemctl stop mysql.service
+          sudo rm -rf /var/lib/mysql/*
+          sudo cp -a "${RUNNER_TEMP}/mysql-seed/." /var/lib/mysql/
+          sudo chown -R mysql:mysql /var/lib/mysql
+          sudo systemctl start mysql.service
+          mysql -h127.0.0.1 -uacore -pacore -e 'SELECT USER(), CURRENT_USER();' acore_auth
+
       # Copy .conf from .dist only (no sed). Runtime overrides use AC_* env vars
       # (ConfigMgr: ini key → AC_UPPER_SNAKE, e.g. Console.Enable → AC_CONSOLE_ENABLE).
       - name: Prepare server conf + AC_*
@@ -264,6 +353,48 @@ jobs:
             echo "E2E_CHAR_DSN=acore:acore@tcp(127.0.0.1:3306)/acore_characters"
             echo "E2E_WORLD_DSN=acore:acore@tcp(127.0.0.1:3306)/acore_world"
           } >> "$GITHUB_ENV"
+
+      - name: Build MySQL seed cache
+        if: ${{ inputs.artifact_run_id != '' && steps.mysql_seed_cache.outputs.cache-hit != 'true' && (matrix.shard == 'all' || matrix.shard == 'ulduar-1') }}
+        run: |
+          set -euo pipefail
+          stash="${RUNNER_TEMP}/pending-sql-stash"
+          mkdir -p "$stash"
+          restore_pending() {
+            for d in "$stash"/*/; do
+              [[ -d "$d" ]] || continue
+              base="$(basename "$d")"
+              mv -f "$d"*.sql "data/sql/updates/${base}/" 2>/dev/null || true
+            done
+          }
+          trap restore_pending EXIT
+          for d in data/sql/updates/pending_db_*; do
+            [[ -d "$d" ]] || continue
+            base="$(basename "$d")"
+            mkdir -p "$stash/$base"
+            mv -f "$d"/*.sql "$stash/$base/" 2>/dev/null || true
+          done
+
+          etc="$(cd env/dist/etc && pwd)"
+          (cd env/dist/bin && timeout 5m ./authserver -c "${etc}/authserver.conf" --dry-run)
+          (cd env/dist/bin && timeout 5m ./worldserver -c "${etc}/worldserver.conf" --dry-run)
+
+          restore_pending
+          trap - EXIT
+
+          sudo systemctl stop mysql.service
+          rm -rf "${RUNNER_TEMP}/mysql-seed"
+          sudo cp -a /var/lib/mysql "${RUNNER_TEMP}/mysql-seed"
+          sudo chown -R "$(id -u):$(id -g)" "${RUNNER_TEMP}/mysql-seed"
+          rm -f "${RUNNER_TEMP}/mysql-seed"/*.pem "${RUNNER_TEMP}/mysql-seed/auto.cnf"
+          sudo systemctl start mysql.service
+
+      - name: Save MySQL seed cache
+        if: ${{ inputs.artifact_run_id != '' && steps.mysql_seed_cache.outputs.cache-hit != 'true' && (matrix.shard == 'all' || matrix.shard == 'ulduar-1') }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/mysql-seed
+          key: e2e-mysql-seed-${{ runner.os }}-${{ steps.mysql_ver.outputs.ver }}-${{ hashFiles('data/sql/base/**', 'data/sql/updates/db_*/**') }}
 
       - name: Start authserver + worldserver (background)
         run: |
@@ -408,31 +539,158 @@ jobs:
             if [[ -n "${E2E_TAGS_FILTER}" ]]; then
               export E2E_TAGS="${E2E_TAGS_FILTER}"
             fi
-            # Shards are balanced by measured package runtime (~13m each). Packages
-            # not named here run in "rest", so new suites need no change.
-            ulduar=(./suites/instances/northrend/ulduar)
-            raids=(
-              ./suites/instances/northrend/trial_of_the_crusader
-              ./suites/instances/trial_of_the_crusader
-              ./suites/instances/classic/onyxias_lair
-              ./suites/social/loot
+            # Shards are balanced across eighteen realms (~3-4m each, near the
+            # single-test floor). Heavy raid suites split named long tests from
+            # their remainder dynamically, and unclaimed packages split 3 ways
+            # by parity so newly added tests/suites always run automatically.
+            ulduar_pkg="./suites/instances/northrend/ulduar"
+            ulduar_heavy=(
+              TestAC_27539_AlgalonBigBangStasis
+              TestAC_27095_FreyaAlliesSpawnRateReduction
+              TestUlduar_AlgalonWipeRespawnsOnce
+              TestUlduar_MimironPhase4BarrageBeamFollowsDBTarget
             )
+            toc_northrend_pkg="./suites/instances/northrend/trial_of_the_crusader"
+            toc_northrend_heavy=(
+              TestToC_AnubarakScarabsFromAllBurrows
+              TestToC_AnubarakBurrowerSubmerge
+            )
+            toc_spikes_pkg="./suites/instances/trial_of_the_crusader"
+            toc_spikes_heavy=(
+              TestAC_28443_ToGCStartUnlockedByEitherCallOfTheCrusade
+            )
+
+            existing_pkgs() {
+              local p
+              for p in "$@"; do
+                [[ -d "$p" ]] && printf '%s\n' "$p"
+              done
+            }
+
+            mapfile -t spells_effects_pkgs < <(existing_pkgs ./suites/spells/effects)
+            mapfile -t spells_aura_pkgs < <(existing_pkgs ./suites/spells/aura ./suites/spells/cooldown)
+            mapfile -t spells_cast_pkgs < <(existing_pkgs ./suites/spells/cast)
+            mapfile -t raids_pkgs < <(existing_pkgs ./suites/instances/classic/onyxias_lair ./suites/instances/tbc/karazhan)
+            mapfile -t loot_quests_pkgs < <(existing_pkgs ./suites/social/loot ./suites/quests/frostmourne)
+            mapfile -t combat_pkgs < <(existing_pkgs ./suites/combat/threat ./suites/combat/pets ./suites/combat/charm ./suites/combat/vehicles)
+
+            run_pkg_named() {
+              local pkg="$1"; shift
+              local all_tests=() selected=() t want
+              mapfile -t all_tests < <(go test -tags=e2e -list '^Test' "$pkg" | grep '^Test')
+              for t in "${all_tests[@]}"; do
+                for want in "$@"; do
+                  if [[ "$t" == "$want" ]]; then
+                    selected+=("$t")
+                    break
+                  fi
+                done
+              done
+              if (( ${#selected[@]} == 0 )); then
+                echo "No matching tests in ${pkg} for shard ${E2E_SHARD}; skipping."
+                return 0
+              fi
+              local pattern
+              pattern="$(IFS='|'; printf '%s' "${selected[*]}")"
+              run_go_test -run "^(${pattern})$" "$pkg"
+            }
+
+            run_pkg_except() {
+              local pkg="$1"; shift
+              local all_tests=() selected=() t skip found
+              mapfile -t all_tests < <(go test -tags=e2e -list '^Test' "$pkg" | grep '^Test')
+              for t in "${all_tests[@]}"; do
+                found=0
+                for skip in "$@"; do
+                  if [[ "$t" == "$skip" ]]; then
+                    found=1
+                    break
+                  fi
+                done
+                (( found == 0 )) && selected+=("$t")
+              done
+              (( ${#selected[@]} > 0 )) || { echo "::error::no tests left in ${pkg} for shard ${E2E_SHARD}"; exit 1; }
+              local pattern
+              pattern="$(IFS='|'; printf '%s' "${selected[*]}")"
+              run_go_test -run "^(${pattern})$" "$pkg"
+            }
+
+            run_rest_third() {
+              local rem="$1" i=0
+              local claimed rest=() selected=()
+              claimed="$(go list -tags=e2e \
+                "${ulduar_pkg}" "${toc_northrend_pkg}" "${toc_spikes_pkg}" \
+                "${spells_effects_pkgs[@]}" "${spells_aura_pkgs[@]}" "${spells_cast_pkgs[@]}" \
+                "${raids_pkgs[@]}" "${loot_quests_pkgs[@]}" "${combat_pkgs[@]}")"
+              mapfile -t rest < <(go list -tags=e2e ./... | grep -vxF -f <(printf '%s\n' "${claimed}"))
+              for pkg in "${rest[@]}"; do
+                if (( i % 3 == rem )); then
+                  selected+=("$pkg")
+                fi
+                i=$((i + 1))
+              done
+              (( ${#selected[@]} > 0 )) || { echo "::error::no packages left for shard ${E2E_SHARD}"; exit 1; }
+              run_go_test "${selected[@]}"
+            }
+
             case "${E2E_SHARD}" in
               all)
                 # shellcheck disable=SC2086
                 run_go_test ${packages_raw}
                 ;;
-              ulduar)
-                run_go_test "${ulduar[@]}"
+              ulduar-1)
+                run_pkg_named "${ulduar_pkg}" "${ulduar_heavy[0]}"
+                ;;
+              ulduar-2)
+                run_pkg_named "${ulduar_pkg}" "${ulduar_heavy[1]}"
+                ;;
+              ulduar-3)
+                run_pkg_named "${ulduar_pkg}" "${ulduar_heavy[2]}"
+                ;;
+              ulduar-4)
+                run_pkg_named "${ulduar_pkg}" "${ulduar_heavy[3]}"
+                ;;
+              ulduar-rest)
+                run_pkg_except "${ulduar_pkg}" "${ulduar_heavy[@]}"
+                ;;
+              toc-1)
+                run_pkg_named "${toc_northrend_pkg}" "${toc_northrend_heavy[@]}"
+                ;;
+              toc-2)
+                run_pkg_except "${toc_northrend_pkg}" "${toc_northrend_heavy[@]}"
+                ;;
+              toc-3)
+                run_pkg_named "${toc_spikes_pkg}" "${toc_spikes_heavy[@]}"
+                ;;
+              toc-4)
+                run_pkg_except "${toc_spikes_pkg}" "${toc_spikes_heavy[@]}"
+                ;;
+              spells-effects)
+                run_go_test "${spells_effects_pkgs[@]}"
+                ;;
+              spells-aura)
+                run_go_test "${spells_aura_pkgs[@]}"
+                ;;
+              spells-cast)
+                run_go_test "${spells_cast_pkgs[@]}"
                 ;;
               raids)
-                run_go_test "${raids[@]}"
+                run_go_test "${raids_pkgs[@]}"
                 ;;
-              rest)
-                claimed="$(go list -tags=e2e "${ulduar[@]}" "${raids[@]}")"
-                mapfile -t rest < <(go list -tags=e2e ./... | grep -vxF -f <(printf '%s\n' "${claimed}"))
-                (( ${#rest[@]} > 0 )) || { echo '::error::no packages left for shard rest'; exit 1; }
-                run_go_test "${rest[@]}"
+              loot-quests)
+                run_go_test "${loot_quests_pkgs[@]}"
+                ;;
+              combat)
+                run_go_test "${combat_pkgs[@]}"
+                ;;
+              rest-1)
+                run_rest_third 0
+                ;;
+              rest-2)
+                run_rest_third 1
+                ;;
+              rest-3)
+                run_rest_third 2
                 ;;
               *)
                 echo "unknown shard: ${E2E_SHARD}"

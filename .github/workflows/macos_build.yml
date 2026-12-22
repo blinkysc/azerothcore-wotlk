@@ -27,6 +27,9 @@ jobs:
           - macos-15
     runs-on: ${{ matrix.os }}
     name: ${{ matrix.os }}
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
     if: |
       github.repository == 'azerothcore/azerothcore-wotlk'
       && !github.event.pull_request.draft
@@ -46,8 +49,8 @@ jobs:
       - name: reset ccache stats
         shell: bash
         run: ccache -z || true
-      - name: Install latest bash
-        run: brew install bash
+      - name: Install latest bash and ninja
+        run: brew install bash ninja
       - name: Configure OS
         run: source ./acore.sh install-deps
       - name: Build

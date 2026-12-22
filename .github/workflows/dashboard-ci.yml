@@ -58,7 +58,7 @@ jobs:
           - os: ubuntu-24.04
           - os: ubuntu-26.04
     runs-on: ${{ matrix.os }}
-    if: github.repository == 'azerothcore/azerothcore-wotlk' && !github.event.pull_request.draft
+    if: (github.repository == 'azerothcore/azerothcore-wotlk' || github.repository == 'blinkysc/azerothcore-wotlk') && !github.event.pull_request.draft
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -90,18 +90,18 @@ jobs:
           - os: ubuntu-24.04
           - os: ubuntu-26.04
     runs-on: ${{ matrix.os }}
-    if: github.repository == 'azerothcore/azerothcore-wotlk' && !github.event.pull_request.draft
+    if: (github.repository == 'azerothcore/azerothcore-wotlk' || github.repository == 'blinkysc/azerothcore-wotlk') && !github.event.pull_request.draft
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: Install ccache
+      - name: Install build tools (ccache, ninja, lld)
         shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ccache
+          sudo apt-get update -qq
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o Dpkg::Use-Pty=0 ccache ninja-build lld
           ccache --version
 
       # Detect the compilers that acore.sh / CMake will end up using.
@@ -188,6 +188,7 @@ jobs:
           CCACHE_DIR: ${{ github.workspace }}/var/ccache
         run: |
           mkdir -p "$CCACHE_DIR"
+          rm -f "$CCACHE_DIR/cache.debug"
           cat <<EOF >> "$GITHUB_ENV"
           CCACHE_BASEDIR=${{ github.workspace }}
           CCACHE_DIR=${{ github.workspace }}/var/ccache
@@ -195,9 +196,8 @@ jobs:
           CCACHE_MAXSIZE=5G
           CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime
           CCACHE_COMPRESS=1
-          CCACHE_COMPRESSLEVEL=3
+          CCACHE_COMPRESSLEVEL=1
           CCACHE_COMPILERCHECK=content
-          CCACHE_LOGFILE=${{ github.workspace }}/var/ccache/cache.debug
           CMAKE_C_COMPILER_LAUNCHER=ccache
           CMAKE_CXX_COMPILER_LAUNCHER=ccache
           EOF
@@ -210,9 +210,6 @@ jobs:
           echo
           echo "==== Previous cache stats ===="
           ccache -s || true
-          echo
-          echo "==== Top cache results (from prior runs) ===="
-          grep -o 'result: .*' "${{ github.workspace }}/var/ccache/cache.debug" 2>/dev/null | sort | uniq -c | sort -nr | head || true
 
       - name: Reset ccache stats
         shell: bash
@@ -221,15 +218,66 @@ jobs:
       - name: Configure AzerothCore settings
         run: |
             touch conf/config.sh
-            echo 'MTHREADS=4' >> conf/config.sh
+            echo 'MTHREADS=0' >> conf/config.sh
             echo 'CBUILD_TESTING=ON' >> conf/config.sh
             echo 'AC_ENABLE_ROOT_CMAKE_INSTALL=1' >> conf/config.sh
             echo 'export AC_CONFIG_POLICY=$AC_CONFIG_POLICY_PRESET_ZERO_CONF' >> conf/config.sh
             echo 'AC_ENABLE_CONF_COPY_ON_INSTALL=0' >> conf/config.sh
+            echo 'CCUSTOMOPTIONS="-G Ninja -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld"' >> conf/config.sh
             cat conf/config.sh
 
             # debug content of AC_CONFIG_POLICY
             ./acore.sh config show AC_CONFIG_POLICY
+
+      - name: Tune MySQL for ephemeral CI imports
+        run: |
+          sudo mkdir -p /etc/mysql/mysql.conf.d
+          sudo tee /etc/mysql/mysql.conf.d/99-ci-fast.cnf >/dev/null <<'EOF'
+          [mysqld]
+          skip-log-bin
+          innodb_flush_log_at_trx_commit = 0
+          innodb_doublewrite = 0
+          innodb_buffer_pool_size = 1G
+          innodb_log_buffer_size = 64M
+          sync_binlog = 0
+          EOF
+          if sudo systemctl is-active --quiet mysql.service; then
+            sudo systemctl restart mysql.service
+          fi
+
+      - name: Resolve client-data version
+        id: client_data_ver
+        run: |
+          ver="$(sed -n 's/^[[:space:]]*local VERSION=//p' apps/installer/includes/functions.sh | head -n 1)"
+          echo "version=${ver:-unknown}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore client-data cache
+        id: restore_client_data
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/client-data-cache
+          key: client-data-${{ steps.client_data_ver.outputs.version }}
+
+      - name: Populate client-data cache
+        if: steps.restore_client_data.outputs.cache-hit != 'true'
+        run: DATAPATH="${RUNNER_TEMP}/client-data-cache" ./acore.sh client-data
+
+      - name: Save client-data cache
+        if: steps.restore_client_data.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/client-data-cache
+          key: client-data-${{ steps.client_data_ver.outputs.version }}
+
+      - name: Stage cached client-data
+        run: |
+          mkdir -p env/dist/bin
+          # Copy top-level files (data-version) rather than hardlinking so
+          # comp_compile's chown/chmod on env/dist/bin never mutates the cache.
+          find "${RUNNER_TEMP}/client-data-cache" -mindepth 1 -maxdepth 1 -type f \
+            -exec cp -af {} env/dist/bin/ \;
+          find "${RUNNER_TEMP}/client-data-cache" -mindepth 1 -maxdepth 1 -type d \
+            -exec sh -c 'cp -afl "$1" env/dist/bin/ 2>/dev/null || cp -af "$1" env/dist/bin/' _ {} \;
 
       - name: Test module commands
         run: |
