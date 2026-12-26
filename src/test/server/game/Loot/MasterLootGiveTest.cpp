@@ -703,6 +703,56 @@ TEST_F(MasterLootGiveTest, GivingItemNobodyCouldLootAtGenerationKeepsTheLastItem
 }
 
 // cppcheck-suppress syntaxError
+TEST_F(MasterLootGiveTest, OnlyLootersTakeItemsAndMoney)
+{
+    GroupObj->SetLootMethodForTest(FREE_FOR_ALL);
+    Member->SetLootGUID(Corpse->GetGUID());
+    LootItem& item = AddNormalLootItem(TEST_LOOT_ITEM_ID, false);
+    Corpse->loot.gold = 100;
+
+    auto takeAll = [this]()
+    {
+        WorldPacket itemPacket(CMSG_AUTOSTORE_LOOT_ITEM, 1);
+        itemPacket << uint8(0);
+        Member->GetSession()->HandleAutostoreLootItemOpcode(itemPacket);
+        WorldPacket moneyPacket(CMSG_LOOT_MONEY, 0);
+        Member->GetSession()->HandleLootMoneyOpcode(moneyPacket);
+    };
+
+    takeAll();
+    EXPECT_FALSE(item.is_looted);
+    EXPECT_EQ(Member->GetItemCount(TEST_LOOT_ITEM_ID), 0u);
+    EXPECT_EQ(Corpse->loot.gold, 100u);
+    EXPECT_EQ(Member->GetMoney(), 0u);
+
+    Corpse->loot.AddLooter(Member->GetGUID());
+    takeAll();
+    EXPECT_TRUE(item.is_looted);
+    EXPECT_EQ(Member->GetItemCount(TEST_LOOT_ITEM_ID), 1u);
+    EXPECT_EQ(Corpse->loot.gold, 0u);
+    EXPECT_GT(Member->GetMoney(), 0u);
+}
+
+// cppcheck-suppress syntaxError
+TEST_F(MasterLootGiveTest, RefusesMasterLooterNotLooting)
+{
+    LootItem& item = AddNormalLootItem(TEST_LOOT_ITEM_ID, true);
+
+    Corpse->loot.RemoveLooter(Master->GetGUID());
+    SendMasterGive(0, Member->GetGUID());
+    EXPECT_FALSE(item.is_looted);
+    EXPECT_EQ(Member->GetItemCount(TEST_LOOT_ITEM_ID), 0u);
+}
+
+// cppcheck-suppress syntaxError
+TEST_F(MasterLootGiveTest, ClearingTheLootForgetsItsLooters)
+{
+    ASSERT_TRUE(Corpse->loot.HasLooter(Master->GetGUID()));
+    Corpse->loot.clear();
+    EXPECT_FALSE(Corpse->loot.HasLooter(Master->GetGUID()));
+}
+
+// cppcheck-suppress syntaxError
 TEST_F(MasterLootGiveTest, LootingItemNobodyCouldLootAtGenerationKeepsTheLastItem)
 {
     // Member, the only player who can loot the Alliance-only item, is away while the loot is generated.
@@ -1012,6 +1062,40 @@ TEST_F(MasterLootGiveTest, CountsLeftoverItemStillBeingRolledFor)
 }
 
 // cppcheck-suppress syntaxError
+TEST_F(MasterLootGiveTest, CountsLeftoverItemAnotherGroupIsRollingFor)
+{
+    GroupObj->SetLootMethodForTest(GROUP_LOOT);
+    LootItem& item = AddNormalLootItem(TEST_LOOT_ITEM_ID, true);
+    item.is_counted = false;
+    Corpse->loot.unlootedCount = 0;
+    MasterLootTestGroup rollingGroup(FarMember, {});
+    rollingGroup.AddActiveRoll(&Corpse->loot, item, 0, 2, 1);
+
+    Corpse->loot.CountItemsForGroup(GroupObj.get(), Corpse);
+    EXPECT_TRUE(item.is_counted);
+    EXPECT_FALSE(Corpse->loot.isLooted());
+    rollingGroup.ClearRollsForTest();
+}
+
+// cppcheck-suppress syntaxError
+TEST_F(MasterLootGiveTest, CountsLeftoverItemWithoutGroupOnlyWhileRolledFor)
+{
+    LootItem& item = AddNormalLootItem(TEST_LOOT_ITEM_ID, true);
+    item.is_counted = false;
+    Corpse->loot.unlootedCount = 0;
+
+    Corpse->loot.CountItemsForGroup(nullptr, Corpse);
+    EXPECT_FALSE(item.is_counted);
+    EXPECT_TRUE(Corpse->loot.isLooted());
+
+    GroupObj->AddActiveRoll(&Corpse->loot, item, 0, 2, 1);
+    Corpse->loot.CountItemsForGroup(nullptr, Corpse);
+    EXPECT_TRUE(item.is_counted);
+    EXPECT_FALSE(Corpse->loot.isLooted());
+    GroupObj->ClearRollsForTest();
+}
+
+// cppcheck-suppress syntaxError
 TEST_F(MasterLootGiveTest, CountsLeftoverQuestItemOnlyWhileRolledFor)
 {
     GroupObj->SetLootMethodForTest(GROUP_LOOT);
@@ -1049,6 +1133,26 @@ TEST_F(MasterLootGiveTest, CountsLeftoverBlockedItemOnlyUnderMasterLoot)
     GroupObj->SetLootMethodForTest(MASTER_LOOT);
     Corpse->loot.CountItemsForGroup(GroupObj.get(), Corpse);
     EXPECT_EQ(Corpse->loot.unlootedCount, 1u);
+}
+
+// cppcheck-suppress syntaxError
+TEST_F(MasterLootGiveTest, RefusesSlotWithRollMissingFromGroupRolls)
+{
+    LootItem& item = AddNormalLootItem(TEST_LOOT_ITEM_ID, true);
+    MasterLootTestGroup rollingGroup(FarMember, {});
+    rollingGroup.AddActiveRoll(&Corpse->loot, item, 0, 1);
+
+    SendMasterGive(0, Member->GetGUID());
+    EXPECT_EQ(Member->GetItemCount(TEST_LOOT_ITEM_ID), 0u);
+    EXPECT_FALSE(item.is_looted);
+    EXPECT_EQ(Corpse->loot.unlootedCount, 1u);
+    ASSERT_EQ(MasterLootPacketCapture::Errors.size(), 1u);
+    EXPECT_EQ(MasterLootPacketCapture::Errors[0].Error, LOOT_ERROR_MASTER_OTHER);
+
+    rollingGroup.ClearRollsForTest();
+    SendMasterGive(0, Member->GetGUID());
+    EXPECT_EQ(Member->GetItemCount(TEST_LOOT_ITEM_ID), 1u);
+    EXPECT_TRUE(item.is_looted);
 }
 
 // cppcheck-suppress syntaxError
@@ -1174,4 +1278,111 @@ TEST_F(MasterLootGiveTest, RefusesMemberWithPendingBind)
     EXPECT_FALSE(item.is_looted);
     ASSERT_EQ(MasterLootPacketCapture::Errors.size(), 1u);
     EXPECT_EQ(MasterLootPacketCapture::Errors[0].Error, LOOT_ERROR_MASTER_OTHER);
+}
+
+// cppcheck-suppress syntaxError
+TEST_F(MasterLootGiveTest, ItemsOfAMembersTurnAreOnlyForThem)
+{
+    GroupObj->SetLootMethodForTest(GROUP_LOOT);
+    Corpse->loot.roundRobinPlayer = Master->GetGUID();
+    LootItem& item = AddNormalLootItem(TEST_LOOT_ITEM_ID, false);
+    ASSERT_TRUE(LootWindowItems(Member, GROUP_PERMISSION).empty());
+
+    InventoryResult msg = EQUIP_ERR_OK;
+    EXPECT_EQ(Member->StoreLootItem(0, &Corpse->loot, msg), nullptr);
+    EXPECT_FALSE(item.is_looted);
+
+    // with Round Robin the threshold doesn't matter
+    GroupObj->SetLootMethodForTest(ROUND_ROBIN);
+    item.is_underthreshold = false;
+    ASSERT_TRUE(LootWindowItems(Member, ROUND_ROBIN_PERMISSION).empty());
+    EXPECT_EQ(Member->StoreLootItem(0, &Corpse->loot, msg), nullptr);
+    EXPECT_FALSE(item.is_looted);
+
+    Corpse->loot.roundRobinPlayer = Member->GetGUID();
+    EXPECT_NE(Member->StoreLootItem(0, &Corpse->loot, msg), nullptr);
+    EXPECT_TRUE(item.is_looted);
+}
+
+// cppcheck-suppress syntaxError
+TEST_F(MasterLootGiveTest, TurnDoesNotReserveItemsForEverybody)
+{
+    GroupObj->SetLootMethodForTest(GROUP_LOOT);
+    Corpse->loot.roundRobinPlayer = Master->GetGUID();
+    AddNormalLootItem(TEST_LOOT_ITEM_ID, false).is_underthreshold = false; // everybody passed on it
+    AddNormalLootItem(TEST_LOOT_ITEM_ID, false, false, true);
+    Corpse->loot.FillNotNormalLootFor(Member);
+    ASSERT_EQ(LootWindowItems(Member, GROUP_PERMISSION).size(), 2u);
+
+    InventoryResult msg = EQUIP_ERR_OK;
+    EXPECT_NE(Member->StoreLootItem(0, &Corpse->loot, msg), nullptr);
+    EXPECT_NE(Member->StoreLootItem(1, &Corpse->loot, msg), nullptr);
+}
+
+// cppcheck-suppress syntaxError
+TEST_F(MasterLootGiveTest, RollWinnerTakesTheItemOutOfTurn)
+{
+    GroupObj->SetLootMethodForTest(GROUP_LOOT);
+    Corpse->loot.roundRobinPlayer = Master->GetGUID();
+    // below the threshold when the creature died, and rolled for because the leader lowered it before the first open
+    LootItem& item = AddNormalLootItem(TEST_LOOT_ITEM_ID, false);
+    item.rollWinnerGUID = Member->GetGUID();
+    ASSERT_EQ(LootWindowItems(Member, GROUP_PERMISSION).size(), 1u);
+
+    InventoryResult msg = EQUIP_ERR_OK;
+    EXPECT_EQ(FarMember->StoreLootItem(0, &Corpse->loot, msg), nullptr);
+    EXPECT_FALSE(item.is_looted);
+    EXPECT_NE(Member->StoreLootItem(0, &Corpse->loot, msg), nullptr);
+    EXPECT_TRUE(item.is_looted);
+}
+
+// cppcheck-suppress syntaxError
+TEST_F(MasterLootGiveTest, CreatureLootFollowsTheGroupItBelongsTo)
+{
+    GroupObj->SetLootMethodForTest(GROUP_LOOT);
+    sGroupMgr->AddGroup(GroupObj.get());
+    Corpse->SetLootRecipient(Master);
+    Corpse->loot.roundRobinPlayer = FarMember->GetGUID();
+    AddNormalLootItem(TEST_LOOT_ITEM_ID, false);
+    AddNormalLootItem(TEST_LOOT_ITEM_ID, false).is_underthreshold = false;
+    Member->SetLootGUID(Corpse->GetGUID());
+    Member->SetGroup(nullptr);
+
+    InventoryResult msg = EQUIP_ERR_OK;
+    EXPECT_EQ(Member->StoreLootItem(0, &Corpse->loot, msg), nullptr);
+
+    // without the group, all the items are for the recipient
+    sGroupMgr->RemoveGroup(GroupObj.get());
+    Master->SetGroup(nullptr);
+    for (uint8 slot : { 0, 1 })
+    {
+        EXPECT_EQ(Member->StoreLootItem(slot, &Corpse->loot, msg), nullptr);
+        EXPECT_NE(Master->StoreLootItem(slot, &Corpse->loot, msg), nullptr);
+    }
+}
+
+// cppcheck-suppress syntaxError
+TEST_F(MasterLootGiveTest, ChestLootFollowsTheGroupItBelongsTo)
+{
+    GroupObj->SetLootMethodForTest(ROUND_ROBIN);
+    sGroupMgr->AddGroup(GroupObj.get());
+    Corpse->SetLootRecipient(Master);
+    TestLootChest chest(GetTestMap());
+    chest.SetLootRecipient(Corpse);
+    chest.loot.roundRobinPlayer = FarMember->GetGUID();
+    chest.loot.items.push_back(AddNormalLootItem(TEST_LOOT_ITEM_ID, false));
+    chest.loot.unlootedCount = 1;
+    Member->SetLootGUID(chest.GetGUID());
+    Member->SetGroup(nullptr);
+
+    InventoryResult msg = EQUIP_ERR_OK;
+    EXPECT_EQ(Member->StoreLootItem(0, &chest.loot, msg), nullptr);
+
+    sGroupMgr->RemoveGroup(GroupObj.get());
+    EXPECT_EQ(Member->StoreLootItem(0, &chest.loot, msg), nullptr);
+
+    // the recipient can still open the chest without the group
+    Master->SetLootGUID(chest.GetGUID());
+    Master->SetGroup(nullptr);
+    EXPECT_NE(Master->StoreLootItem(0, &chest.loot, msg), nullptr);
 }
