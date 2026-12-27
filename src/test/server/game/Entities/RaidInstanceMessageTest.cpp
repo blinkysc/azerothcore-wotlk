@@ -54,8 +54,7 @@ protected:
         static RaidInstanceMessageCapture* capture = new RaidInstanceMessageCapture();
         (void)capture;
 
-        _player = CreateTestPlayer(8301, "Raidlock");
-        RaidInstanceMessageCapture::TargetSession = _player->GetSession();
+        RaidInstanceMessageCapture::TargetSession = CreateTestPlayer(8301, "Raidlock")->GetSession();
     }
 
     void TearDown() override
@@ -68,8 +67,12 @@ protected:
     // Sends the message and checks everything behind the type
     void SendMessage(uint32 timeLeft, bool onEnterMap, uint32& type)
     {
+        ASSERT_NE(RaidInstanceMessageCapture::TargetSession, nullptr);
+        Player* player = RaidInstanceMessageCapture::TargetSession->GetPlayer();
+        ASSERT_NE(player, nullptr);
+
         RaidInstanceMessageCapture::Packet = WorldPacket();
-        _player->SendInstanceResetWarning(MAP_NAXXRAMAS, RAID_DIFFICULTY_10MAN_NORMAL, timeLeft, onEnterMap);
+        player->SendInstanceResetWarning(MAP_NAXXRAMAS, RAID_DIFFICULTY_10MAN_NORMAL, timeLeft, onEnterMap);
 
         WorldPacket& packet = RaidInstanceMessageCapture::Packet;
         ASSERT_EQ(packet.GetOpcode(), SMSG_RAID_INSTANCE_MESSAGE);
@@ -84,9 +87,6 @@ protected:
         }
         EXPECT_EQ(packet.rpos(), packet.size());
     }
-
-private:
-    TestPlayer* _player = nullptr;
 };
 }
 
