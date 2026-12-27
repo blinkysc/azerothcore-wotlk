@@ -257,14 +257,14 @@ TEST_F(InstanceInitWorldStatesTest, ArenaSeasonStatesHoldTheSeasonNumbers)
 
     sArenaSeasonMgr->SetSeasonForTest(8, ARENA_SEASON_STATE_IN_PROGRESS);
     _player->SendInitWorldStates(ZONE_ZUL_AMAN, ZONE_ZUL_AMAN);
-    EXPECT_EQ(InitWorldStatesCapture::WorldStates[WORLD_STATE_ARENA_CURRENT_SEASON], 8);
-    EXPECT_EQ(InitWorldStatesCapture::WorldStates[WORLD_STATE_ARENA_PREVIOUS_SEASON], 7);
+    EXPECT_EQ(InitWorldStatesCapture::WorldStates.at(WORLD_STATE_ARENA_CURRENT_SEASON), 8);
+    EXPECT_EQ(InitWorldStatesCapture::WorldStates.at(WORLD_STATE_ARENA_PREVIOUS_SEASON), 7);
 
     // Season 8 has ended, and season 9 has not started
     sArenaSeasonMgr->SetSeasonForTest(8, ARENA_SEASON_STATE_DISABLED);
     _player->SendInitWorldStates(ZONE_ZUL_AMAN, ZONE_ZUL_AMAN);
-    EXPECT_EQ(InitWorldStatesCapture::WorldStates[WORLD_STATE_ARENA_CURRENT_SEASON], 0);
-    EXPECT_EQ(InitWorldStatesCapture::WorldStates[WORLD_STATE_ARENA_PREVIOUS_SEASON], 8);
+    EXPECT_EQ(InitWorldStatesCapture::WorldStates.at(WORLD_STATE_ARENA_CURRENT_SEASON), 0);
+    EXPECT_EQ(InitWorldStatesCapture::WorldStates.at(WORLD_STATE_ARENA_PREVIOUS_SEASON), 8);
 
     sArenaSeasonMgr->SetSeasonForTest(savedSeason, savedState);
 }

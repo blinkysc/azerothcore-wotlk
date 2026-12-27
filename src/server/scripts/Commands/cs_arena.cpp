@@ -274,18 +274,18 @@ public:
 
     static bool HandleArenaSeasonStartCommand(ChatHandler* handler, uint8 seasonId)
     {
+        uint8 const maxSeasonId = 8;
+        if (seasonId == 0 || seasonId > maxSeasonId)
+        {
+            handler->PSendSysMessage("Invalid season id.");
+            return false;
+        }
+
         if (seasonId == sArenaSeasonMgr->GetCurrentSeason())
         {
             sArenaSeasonMgr->SetSeasonState(ARENA_SEASON_STATE_IN_PROGRESS);
             handler->PSendSysMessage("Arena season updated.");
             return true;
-        }
-
-        const uint8 maxSeasonId = 8;
-        if (seasonId > maxSeasonId)
-        {
-            handler->PSendSysMessage("Invalid season id.");
-            return false;
         }
 
         sArenaSeasonMgr->ChangeCurrentSeason(seasonId);
