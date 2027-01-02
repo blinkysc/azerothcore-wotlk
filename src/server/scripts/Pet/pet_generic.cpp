@@ -648,6 +648,16 @@ struct npc_pet_gen_imp_in_a_bottle : public NullCreatureAI
     ObjectGuid _ownerGUID;
     bool _hasParty;
 
+    // The group of party chat: in a battleground it is the own group, not the raid of the battleground.
+    static Group* GetPartyGroup(Player* player)
+    {
+        if (Group* group = player->GetOriginalGroup())
+            return group;
+
+        Group* group = player->GetGroup();
+        return group && !group->isBGGroup() ? group : nullptr;
+    }
+
     void InitializeAI() override
     {
         NullCreatureAI::InitializeAI();
@@ -657,7 +667,7 @@ struct npc_pet_gen_imp_in_a_bottle : public NullCreatureAI
                 if (owner->IsPlayer())
                 {
                     _ownerGUID = owner->GetGUID();
-                    if (owner->ToPlayer()->GetGroup())
+                    if (GetPartyGroup(owner->ToPlayer()))
                     {
                         _hasParty = true;
                         std::string const& text = sCreatureTextMgr->GetLocalizedChatString(me->GetEntry(), 0, 0 /*text group*/, urand(0, 60) /*text id*/, LOCALE_enUS);
@@ -678,8 +688,8 @@ struct npc_pet_gen_imp_in_a_bottle : public NullCreatureAI
                 Talk(0, ObjectAccessor::GetPlayer(*me, _ownerGUID));
             else if (Player* player = ObjectAccessor::GetPlayer(*me, _ownerGUID))
             {
-                if (Group* group = player->GetGroup())
-                    group->BroadcastPacket(&_data, false);
+                if (Group* group = GetPartyGroup(player))
+                    group->BroadcastPacket(&_data, false, group->GetMemberGroup(_ownerGUID));
                 else
                     player->SendDirectMessage(&_data);
             }
