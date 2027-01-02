@@ -859,15 +859,7 @@ public:
                 || gameObject->GetEntry() == GO_STORM_BEACON_FORMATION_GROUNDS)
             {
                 if (IsBossDone(BOSS_LEVIATHAN))
-                {
-                    // Deferred: this hook runs before the object is in world, where SetDestructibleState
-                    // cannot swap the collision model and AddToWorld would re-enable collision
-                    scheduler.Schedule(1ms, [this, guid = gameObject->GetGUID()](TaskContext /*context*/)
-                    {
-                        if (GameObject* beacon = instance->GetGameObject(guid))
-                            beacon->SetDestructibleState(GO_DESTRUCTIBLE_DESTROYED, nullptr, true);
-                    });
-                }
+                    gameObject->SetDestructibleState(GO_DESTRUCTIBLE_DESTROYED, nullptr, true);
                 else
                     _leviathanBeaconGUIDs.insert(gameObject->GetGUID());
                 return;

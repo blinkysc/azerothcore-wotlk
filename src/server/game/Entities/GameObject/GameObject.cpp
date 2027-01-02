@@ -572,9 +572,6 @@ bool GameObject::Create(ObjectGuid::LowType guidlow, uint32 name_id, Map* map, u
 
     SetDisplayId(goinfo->displayId);
 
-    if (!m_model)
-        m_model = CreateModel();
-
     switch (goinfo->type)
     {
         case GAMEOBJECT_TYPE_FISHINGHOLE:
@@ -2777,7 +2774,6 @@ void GameObject::SetDestructibleState(GameObjectDestructibleState state, Player*
                     m_goValue.Building.Health = 0;
                     SetGoAnimProgress(0);
                 }
-                EnableCollision(false);
                 break;
             }
         case GO_DESTRUCTIBLE_REBUILDING:
@@ -2983,14 +2979,21 @@ void GameObject::EnableCollision(bool enable)
 
 void GameObject::UpdateModel()
 {
-    if (!IsInWorld())
-        return;
-    if (m_model)
-        if (GetMap()->ContainsGameObjectModel(*m_model))
-            GetMap()->RemoveGameObjectModel(*m_model);
+    bool const hadModel = m_model != nullptr;
+    bool const wasCollisionEnabled = hadModel && m_model->isEnabled();
+    bool const inWorld = IsInWorld();
+
+    if (inWorld && m_model && GetMap()->ContainsGameObjectModel(*m_model))
+        GetMap()->RemoveGameObjectModel(*m_model);
+
     delete m_model;
     m_model = CreateModel();
-    if (m_model)
+    if (!m_model)
+        return;
+
+    EnableCollision(hadModel ? wasCollisionEnabled : m_model->isEnabled());
+
+    if (inWorld)
         GetMap()->InsertGameObjectModel(*m_model);
 }
 
