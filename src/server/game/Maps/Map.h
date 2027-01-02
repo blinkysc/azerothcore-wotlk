@@ -528,7 +528,8 @@ public:
     void DeleteCorpseData();
     void AddCorpse(Corpse* corpse);
     void RemoveCorpse(Corpse* corpse);
-    Corpse* ConvertCorpseToBones(ObjectGuid const& ownerGuid, bool insignia = false, bool leaveBones = true);
+    Corpse* ConvertCorpseToBones(ObjectGuid const& ownerGuid, bool insignia = false, bool leaveBones = true,
+        bool deleteFromDB = true);
     void RemoveOldCorpses();
 
     static void DeleteRespawnTimesInDB(uint16 mapId, uint32 instanceId);

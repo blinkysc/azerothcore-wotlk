@@ -349,7 +349,7 @@ void WorldSession::HandleMoveWorldportAck()
         if (GetPlayer()->GetCorpseLocation().GetMapId() == mEntry->MapID)
         {
             GetPlayer()->ResurrectPlayer(0.5f);
-            GetPlayer()->RemoveCorpse();
+            GetPlayer()->SpawnCorpseBones();
         }
     }
 

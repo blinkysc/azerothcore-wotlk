@@ -4525,7 +4525,7 @@ void Player::OfflineResurrect(ObjectGuid const& guid, CharacterDatabaseTransacti
 Corpse* Player::CreateCorpse()
 {
     // prevent existence 2 corpse for player
-    SpawnCorpseBones();
+    SpawnCorpseBones(false);
 
     uint32 _uf, _pb, _pb2, _cfb1, _cfb2;
 
@@ -4620,8 +4620,22 @@ void Player::RemoveCorpse()
 
 void Player::SpawnCorpseBones(bool triggerSave /*= true*/, bool leaveBones /*= true*/)
 {
+    uint32 const corpseMapId = _corpseLocation.GetMapId();
+
+    // the body can lie in a dungeon while the player is outside or in another copy of it
+    bool const onOtherMap = HasCorpse() && (corpseMapId != GetMapId() || (GetMap()->IsDungeon() && !GetCorpse()));
     _corpseLocation.WorldRelocate();
-    if (GetMap()->ConvertCorpseToBones(GetGUID(), false, leaveBones) || !leaveBones)
+
+    if (onOtherMap)
+    {
+        sMapMgr->QueueCorpseToBones(corpseMapId, GetGUID(), leaveBones);
+
+        CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+        Corpse::DeleteFromDB(GetGUID(), trans);
+        CharacterDatabase.CommitTransaction(trans);
+    }
+
+    if (GetMap()->ConvertCorpseToBones(GetGUID(), false, leaveBones) || onOtherMap || !leaveBones)
         if (triggerSave && !GetSession()->PlayerLogoutWithSave())   // at logout we will already store the player
         {
             // prevent loading as ghost without corpse

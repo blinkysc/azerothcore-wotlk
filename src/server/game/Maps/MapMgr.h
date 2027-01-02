@@ -24,7 +24,10 @@
 #include "MapInstanced.h"
 #include "MapUpdater.h"
 #include "Object.h"
+#include "ObjectGuid.h"
 #include "Timer.h"
+#include <mutex>
+#include <vector>
 
 class CharCreateRulesTest;
 class Transport;
@@ -155,6 +158,9 @@ public:
 
     MapUpdater* GetMapUpdater() { return &m_updater; }
 
+    // For a corpse on another map than its owner: converted before the next update of the maps
+    void QueueCorpseToBones(uint32 mapId, ObjectGuid ownerGuid, bool leaveBones);
+
     template<typename Worker>
     void DoForAllMaps(Worker&& worker);
 
@@ -165,11 +171,20 @@ private:
     typedef std::unordered_map<uint32, Map*> MapMapType;
     typedef std::vector<bool> InstanceIds;
 
+    struct QueuedCorpse
+    {
+        uint32 MapId;
+        ObjectGuid OwnerGuid;
+        bool LeaveBones;
+    };
+
     MapMgr();
     ~MapMgr();
 
     MapMgr(MapMgr const&);
     MapMgr& operator=(MapMgr const&);
+
+    void ConvertQueuedCorpses();
 
     std::mutex Lock;
     MapMapType i_maps;
@@ -179,6 +194,8 @@ private:
     InstanceIds _instanceIds;
     uint32 _nextInstanceId;
     MapUpdater m_updater;
+    std::mutex _queuedCorpsesLock;
+    std::vector<QueuedCorpse> _queuedCorpses;
 };
 
 template<typename Worker>

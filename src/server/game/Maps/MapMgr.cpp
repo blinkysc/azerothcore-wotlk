@@ -36,6 +36,7 @@
 #include "World.h"
 #include "WorldConfig.h"
 #include "WorldPacket.h"
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -252,8 +253,33 @@ Map::EnterState MapMgr::PlayerCannotEnter(uint32 mapid, Player* player, bool log
     return player->Satisfy(sObjectMgr->GetAccessRequirement(mapid, targetDifficulty), mapid, true) ? Map::CAN_ENTER : Map::CANNOT_ENTER_UNSPECIFIED_REASON;
 }
 
+void MapMgr::QueueCorpseToBones(uint32 mapId, ObjectGuid ownerGuid, bool leaveBones)
+{
+    std::scoped_lock lock(_queuedCorpsesLock);
+    _queuedCorpses.push_back({ mapId, ownerGuid, leaveBones });
+}
+
+void MapMgr::ConvertQueuedCorpses()
+{
+    std::vector<QueuedCorpse> queue;
+    {
+        std::scoped_lock lock(_queuedCorpsesLock);
+        queue.swap(_queuedCorpses);
+    }
+
+    for (QueuedCorpse const& corpse : queue)
+        DoForAllMapsWithMapId(corpse.MapId, [&corpse](Map* map)
+        {
+            // the database row is already deleted, and a new corpse of the player can be saved by now
+            map->ConvertCorpseToBones(corpse.OwnerGuid, false, corpse.LeaveBones, false);
+        });
+}
+
 void MapMgr::Update(uint32 diff)
 {
+    // no map is updated by another thread at this point
+    ConvertQueuedCorpses();
+
     for (uint8 i = 0; i < 4; ++i)
         i_timer[i].Update(diff);
 
@@ -339,6 +365,11 @@ bool MapMgr::IsValidMAP(uint32 mapid, bool startUp)
 
 void MapMgr::UnloadAll()
 {
+    {
+        std::scoped_lock lock(_queuedCorpsesLock);
+        _queuedCorpses.clear();
+    }
+
     for (MapMapType::iterator iter = i_maps.begin(); iter != i_maps.end();)
     {
         iter->second->UnloadAll();
