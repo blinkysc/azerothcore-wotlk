@@ -29,8 +29,10 @@
 #include "ObjectGuid.h"
 #include "ObjectMgr.h"
 #include "Opcodes.h"
+#include "Player.h"
 #include "QueryResult.h"
 #include "ScriptDefines/ServerScript.h"
+#include "SharedDefines.h"
 #include "SocialMgr.h"
 #include "TC9Sidecar.h"
 #include "TradeData.h"
@@ -427,11 +429,30 @@ protected:
         player->GetSession()->HandleBeginTradeOpcode(pkt);
     }
 
-    void SendSetTradeItem(TestPlayer* player, uint8 tradeSlot, Item* item)
+    void SendSetTradeItem(TestPlayer* player, uint8 tradeSlot, uint8 bag, uint8 slot)
     {
         WorldPacket pkt(CMSG_SET_TRADE_ITEM, 3);
-        pkt << tradeSlot << item->GetBagSlot() << item->GetSlot();
+        pkt << tradeSlot << bag << slot;
         player->GetSession()->HandleSetTradeItemOpcode(pkt);
+    }
+
+    void SendSetTradeItem(TestPlayer* player, uint8 tradeSlot, Item* item)
+    {
+        SendSetTradeItem(player, tradeSlot, item->GetBagSlot(), item->GetSlot());
+    }
+
+    void ExpectTradeCanceledOnce()
+    {
+        EXPECT_EQ(TradePacketCapture::Statuses.size(), 2u);
+        EXPECT_EQ(TradePacketCapture::CountStatus(PlayerA->GetSession(), TRADE_STATUS_TRADE_CANCELED), 1u);
+        EXPECT_EQ(TradePacketCapture::CountStatus(PlayerB->GetSession(), TRADE_STATUS_TRADE_CANCELED), 1u);
+        EXPECT_EQ(PlayerA->GetTradeData(), nullptr);
+        EXPECT_EQ(PlayerB->GetTradeData(), nullptr);
+
+        TradePacketCapture::Clear();
+        SendCancelTrade(PlayerA);
+        SendCancelTrade(PlayerB);
+        EXPECT_TRUE(TradePacketCapture::Statuses.empty());
     }
 
     void SendSetTradeGold(TestPlayer* player, uint32 copper)
@@ -538,9 +559,7 @@ TEST_F(TradeAcceptChecksTest, BankItemOfferNeedsBanker)
     OpenTrade(PlayerA, PlayerB);
     SendSetTradeItem(PlayerA, 0, item);
 
-    ASSERT_NE(PlayerA->GetTradeData(), nullptr);
-    EXPECT_EQ(PlayerA->GetTradeData()->GetItem(TradeSlots(0)), nullptr);
-    EXPECT_TRUE(TradePacketCapture::HasStatus(PlayerA->GetSession(), TRADE_STATUS_TRADE_CANCELED));
+    ExpectTradeCanceledOnce();
 
     TestCreature* banker = CreateTestCreature(9511, 904211, TEST_FACTION_HOSTILE_TO_MONSTERS);
     banker->ReplaceAllNpcFlags(UNIT_NPC_FLAG_BANKER);
@@ -548,10 +567,61 @@ TEST_F(TradeAcceptChecksTest, BankItemOfferNeedsBanker)
     GetTestMap()->GetObjectsStore().Insert<Creature>(banker->GetGUID(), banker);
     PlayerA->GetSession()->SendShowBank(banker->GetGUID());
 
+    OpenTrade(PlayerA, PlayerB);
     SendSetTradeItem(PlayerA, 0, item);
 
+    ASSERT_NE(PlayerA->GetTradeData(), nullptr);
     EXPECT_EQ(PlayerA->GetTradeData()->GetItem(TradeSlots(0)), item);
     GetTestMap()->GetObjectsStore().Remove<Creature>(banker->GetGUID());
+}
+
+// An out-of-range trade slot cancels the trade once for both sides.
+// cppcheck-suppress syntaxError
+TEST_F(TradeAcceptChecksTest, SetTradeItemInvalidSlotCancelsTradeOnce)
+{
+    Item* item = AddItemToBackpack(PlayerA, TEST_TRADE_ITEM_ENTRY_A, 1);
+    ASSERT_NE(item, nullptr);
+
+    OpenTrade(PlayerA, PlayerB);
+    SendSetTradeItem(PlayerA, TRADE_SLOT_COUNT, item);
+
+    ExpectTradeCanceledOnce();
+}
+
+// An empty bag position or an untradeable item cancels the trade once for both sides.
+// cppcheck-suppress syntaxError
+TEST_F(TradeAcceptChecksTest, SetTradeItemMissingOrUntradeableCancelsTradeOnce)
+{
+    OpenTrade(PlayerA, PlayerB);
+    SendSetTradeItem(PlayerA, 0, INVENTORY_SLOT_BAG_0, INVENTORY_SLOT_ITEM_START);
+
+    ExpectTradeCanceledOnce();
+
+    Item* item = AddItemToBackpack(PlayerA, TEST_TRADE_ITEM_ENTRY_A, 1);
+    ASSERT_NE(item, nullptr);
+    item->SetBinding(true);
+
+    OpenTrade(PlayerA, PlayerB);
+    SendSetTradeItem(PlayerA, 0, item);
+
+    ExpectTradeCanceledOnce();
+}
+
+// Offering an item already in the trade cancels the trade once for both sides.
+// cppcheck-suppress syntaxError
+TEST_F(TradeAcceptChecksTest, SetTradeItemDuplicateItemCancelsTradeOnce)
+{
+    Item* item = AddItemToBackpack(PlayerA, TEST_TRADE_ITEM_ENTRY_A, 1);
+    ASSERT_NE(item, nullptr);
+
+    OpenTrade(PlayerA, PlayerB);
+    SendSetTradeItem(PlayerA, 0, item);
+    ASSERT_EQ(PlayerA->GetTradeData()->GetItem(TradeSlots(0)), item);
+
+    TradePacketCapture::Clear();
+    SendSetTradeItem(PlayerA, 1, item);
+
+    ExpectTradeCanceledOnce();
 }
 
 // cppcheck-suppress syntaxError

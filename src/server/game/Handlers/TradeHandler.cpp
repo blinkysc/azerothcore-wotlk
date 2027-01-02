@@ -941,12 +941,10 @@ void WorldSession::HandleSetTradeItemOpcode(WorldPacket& recvPacket)
 
     my_trade->UpdateClientStateIndex();
 
-    TradeStatusInfo info;
     // invalid slot number
     if (tradeSlot >= TRADE_SLOT_COUNT)
     {
-        info.Status = TRADE_STATUS_TRADE_CANCELED;
-        SendTradeStatus(info);
+        _player->TradeCancel(true);
         return;
     }
 
@@ -955,8 +953,7 @@ void WorldSession::HandleSetTradeItemOpcode(WorldPacket& recvPacket)
     if (!item || (tradeSlot != TRADE_SLOT_NONTRADED && !item->CanBeTraded(false, true)) ||
         (_player->IsBankPos(bag, slot) && !CanUseBank()))
     {
-        info.Status = TRADE_STATUS_TRADE_CANCELED;
-        SendTradeStatus(info);
+        _player->TradeCancel(true);
         return;
     }
 
@@ -965,12 +962,11 @@ void WorldSession::HandleSetTradeItemOpcode(WorldPacket& recvPacket)
     // prevent place single item into many trade slots using cheating and client bugs
     if (my_trade->HasItem(iGUID))
     {
-        // cheating attempt
-        info.Status = TRADE_STATUS_TRADE_CANCELED;
-        SendTradeStatus(info);
+        _player->TradeCancel(true);
         return;
     }
 
+    TradeStatusInfo info;
     // PlayerScript Hook for checking traded items if we want to filter them in a custom module
     if (!sScriptMgr->OnPlayerCanSetTradeItem(_player, item, tradeSlot))
     {
