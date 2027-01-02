@@ -19,6 +19,7 @@
 #define _ARENATEAMMGR_H
 
 #include "ArenaTeam.h"
+#include <atomic>
 
 constexpr uint32 MAX_ARENA_TEAM_ID = 0xFFF00000;
 constexpr uint32 MAX_TEMP_ARENA_TEAM_ID = 0xFFFFFFFE;
@@ -54,8 +55,8 @@ public:
     uint32 GenerateArenaTeamId();
     void SetNextArenaTeamId(uint32 Id) { NextArenaTeamId = Id; }
 
-    uint32 GetNextArenaLogId() { return ++LastArenaLogId; }
-    void SetLastArenaLogId(uint32 id) { LastArenaLogId = id; }
+    uint32 GetNextArenaLogId() { return LastArenaLogId.fetch_add(1, std::memory_order_relaxed) + 1; }
+    void SetLastArenaLogId(uint32 id) { LastArenaLogId.store(id, std::memory_order_relaxed); }
 
     uint32 GenerateTempArenaTeamId();
 
@@ -63,7 +64,7 @@ protected:
     uint32 NextArenaTeamId;
     uint32 NextTempArenaTeamId;
     ArenaTeamContainer ArenaTeamStore;
-    uint32 LastArenaLogId;
+    std::atomic<uint32> LastArenaLogId{ 0 };
 };
 
 #define sArenaTeamMgr ArenaTeamMgr::instance()

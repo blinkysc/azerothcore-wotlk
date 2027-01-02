@@ -885,17 +885,10 @@ void Battleground::EndBattleground(PvPTeamId winnerTeamId)
     }
 
     CharacterDatabasePreparedStatement* stmt = nullptr;
-    uint64 battlegroundId = 1;
+    uint64 battlegroundId = 0;
     if (isBattleground() && sWorld->getBoolConfig(CONFIG_BATTLEGROUND_STORE_STATISTICS_ENABLE))
     {
-        stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_PVPSTATS_MAXID);
-        PreparedQueryResult result = CharacterDatabase.Query(stmt);
-
-        if (result)
-        {
-            Field* fields = result->Fetch();
-            battlegroundId = fields[0].Get<uint64>() + 1;
-        }
+        battlegroundId = sBattlegroundMgr->GeneratePvpStatsBattlegroundId();
 
         stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_PVPSTATS_BATTLEGROUND);
         stmt->SetData(0, battlegroundId);

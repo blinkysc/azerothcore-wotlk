@@ -20,6 +20,7 @@
 
 #include "Group.h"
 #include <mutex>
+#include <shared_mutex>
 #include <vector>
 
 class GroupMgr
@@ -47,6 +48,8 @@ public:
 
     void QueueEndRoll(ObjectGuid::LowType groupLowGuid, ObjectGuid lootSourceGuid);
     void ProcessPendingEndRolls();
+    void QueueOriginalGroupRejoin(ObjectGuid playerGuid);
+    void ProcessPendingOriginalGroupRejoins();
 
 protected:
     struct PendingEndRoll
@@ -59,8 +62,11 @@ protected:
     GroupIds            _groupIds;
     ObjectGuid::LowType _nextGroupId;
     GroupContainer      GroupStore;
+    mutable std::shared_mutex _groupStoreLock;
     std::mutex          _pendingEndRollsLock;
     std::vector<PendingEndRoll> _pendingEndRolls;
+    std::mutex          _pendingOriginalGroupRejoinsLock;
+    std::vector<ObjectGuid> _pendingOriginalGroupRejoins;
 };
 
 #define sGroupMgr GroupMgr::instance()

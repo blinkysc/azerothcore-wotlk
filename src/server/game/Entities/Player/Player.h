@@ -2552,6 +2552,7 @@ public:
     // Battleground Group System
     void SetBattlegroundOrBattlefieldRaid(Group* group, int8 subgroup = -1);
     void RemoveFromBattlegroundOrBattlefieldRaid();
+    void FinishOriginalGroupRejoin();
     Group* GetOriginalGroup() { return m_originalGroup.getTarget(); }
     GroupReference& GetOriginalGroupRef() { return m_originalGroup; }
     [[nodiscard]] uint8 GetOriginalSubGroup() const { return m_originalGroup.getSubGroup(); }

@@ -24,6 +24,8 @@
 #include "CreatureAIImpl.h"
 #include "DBCEnums.h"
 #include "ObjectGuid.h"
+#include <atomic>
+#include <mutex>
 #include <unordered_map>
 
 typedef std::map<uint32, Battleground*> BattlegroundContainer;
@@ -118,6 +120,12 @@ public:
     void RecordRandomBGDemand(BattlegroundBracketId bracketId, uint32 peakPlayersPerTeam);
     [[nodiscard]] RandomBGDemand const& GetRandomBGDemand(BattlegroundBracketId bracketId) const { return _randomBGDemand[bracketId]; }
 
+    uint64 GeneratePvpStatsBattlegroundId()
+    {
+        return _nextPvpStatsBattlegroundId.fetch_add(1, std::memory_order_relaxed);
+    }
+    void SetNextPvpStatsBattlegroundId(uint64 id) { _nextPvpStatsBattlegroundId.store(id, std::memory_order_relaxed); }
+
     void ToggleArenaTesting();
     void ToggleTesting();
 
@@ -177,6 +185,8 @@ private:
 
     BattlegroundQueue m_BattlegroundQueues[MAX_BATTLEGROUND_QUEUE_TYPES];
 
+    std::mutex _bgFreeSlotQueueLock;
+    std::mutex _queueUpdateSchedulerLock;
     std::vector<uint64> m_QueueUpdateScheduler;
     bool   m_ArenaTesting;
     bool   m_Testing;
@@ -184,7 +194,9 @@ private:
     uint32 m_AutoDistributionTimeChecker;
     uint32 m_NextPeriodicQueueUpdateTime;
     BattleMastersMap mBattleMastersMap;
+    std::mutex _randomBGDemandLock;
     std::array<RandomBGDemand, MAX_BATTLEGROUND_BRACKETS> _randomBGDemand;
+    std::atomic<uint64> _nextPvpStatsBattlegroundId{ 1 };
 
     BattlegroundTemplate const* GetBattlegroundTemplateByMapId(uint32 mapId)
     {

@@ -891,11 +891,11 @@ bool Group::RemoveMember(ObjectGuid guid, RemoveMethod const& method /*= GROUP_R
             if (!sToCloud9Sidecar->ClusterModeEnabled() || isBGGroup() || isBFGroup())
             {
                 // The player may still be in a group: the battleground or battlefield raid when removed from the
-                // original group, or the original group when removed from the raid. Send it instead of an uninvite
-                // or empty list, which would clear that group on the client
+                // original group, or the original group when removed from the raid (possibly deferred to the world
+                // thread). Send it instead of an uninvite or empty list, which would clear that group on the client
                 if (Group* group = player->GetGroup())
                     group->SendUpdateToPlayer(player->GetGUID());
-                else
+                else if (!player->GetOriginalGroup())
                 {
                     WorldPacket data;
                     if (method == GROUP_REMOVEMETHOD_KICK || method == GROUP_REMOVEMETHOD_KICK_LFG)
@@ -1126,11 +1126,12 @@ void Group::ForcedDisband(bool hideDestroy /* = false */)
         if (isRaidGroup())
             player->UpdateForQuestWorldObjects();
 
-        // The player may still belong to another group (original group after a BG/BF raid ends, or BG/BF raid after
-        // the original group ends). Refresh only this player and skip SMSG_GROUP_DESTROYED so the client keeps it.
+        // The player may still belong to another group (original group after a BG/BF raid ends, possibly deferred
+        // to the world thread, or BG/BF raid after the original group ends). Refresh only this player and skip
+        // SMSG_GROUP_DESTROYED so the client keeps it.
         if (Group* group = player->GetGroup())
             group->SendUpdateToPlayer(player->GetGUID());
-        else
+        else if (!player->GetOriginalGroup())
         {
             WorldPacket data;
             if (!hideDestroy)

@@ -18,6 +18,7 @@
 #include "ObjectMgr.h"
 #include "AchievementMgr.h"
 #include "ArenaTeamMgr.h"
+#include "BattlegroundMgr.h"
 #include "CharacterCache.h"
 #include "Chat.h"
 #include "Common.h"
@@ -7799,6 +7800,10 @@ void ObjectMgr::SetHighestGuids()
     result = CharacterDatabase.Query("SELECT MAX(fight_id) FROM log_arena_fights");
     if (result)
         sArenaTeamMgr->SetLastArenaLogId((*result)[0].Get<uint32>());
+
+    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_PVPSTATS_MAXID);
+    if (PreparedQueryResult pvpStatsResult = CharacterDatabase.Query(stmt))
+        sBattlegroundMgr->SetNextPvpStatsBattlegroundId((*pvpStatsResult)[0].Get<uint64>() + 1);
 
     result = CharacterDatabase.Query("SELECT MAX(setguid) FROM character_equipmentsets");
     if (result)

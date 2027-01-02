@@ -23,6 +23,11 @@
 #include "MapMgr.h"
 #include "Metric.h"
 
+namespace
+{
+    thread_local bool s_isMapWorkerThread = false;
+}
+
 class UpdateRequest
 {
 public:
@@ -124,6 +129,11 @@ bool MapUpdater::activated()
     return !_workerThreads.empty();
 }
 
+bool MapUpdater::IsWorkerThread()
+{
+    return s_isMapWorkerThread;
+}
+
 void MapUpdater::update_finished()
 {
     // Release, so the acquire load in wait() synchronizes with every worker's decrement and sees
@@ -138,6 +148,8 @@ void MapUpdater::update_finished()
 
 void MapUpdater::WorkerThread()
 {
+    s_isMapWorkerThread = true;
+
     LoginDatabase.WarnAboutSyncQueries(true);
     CharacterDatabase.WarnAboutSyncQueries(true);
     WorldDatabase.WarnAboutSyncQueries(true);

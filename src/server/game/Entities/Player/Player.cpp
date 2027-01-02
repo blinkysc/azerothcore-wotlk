@@ -80,6 +80,7 @@
 #include "LootStore.h"
 #include "Map.h"
 #include "MapMgr.h"
+#include "MapUpdater.h"
 #include "MiscPackets.h"
 #include "Object.h"
 #include "ObjectAccessor.h"
@@ -1582,7 +1583,9 @@ void Player::ProcessDelayedOperations()
 
     if (m_DelayedOperations & DELAYED_BG_GROUP_RESTORE)
     {
-        if (Group* g = GetGroup())
+        if (MapUpdater::IsWorkerThread())
+            sGroupMgr->QueueOriginalGroupRejoin(GetGUID());
+        else if (Group* g = GetGroup(); g && !g->isBGGroup() && !g->isBFGroup())
             g->SendUpdateToPlayer(GetGUID());
     }
 
@@ -13757,6 +13760,18 @@ void Player::RemoveFromBattlegroundOrBattlefieldRaid()
 {
     //remove existing reference
     m_group.unlink();
+    if (GetOriginalGroup() && MapUpdater::IsWorkerThread())
+    {
+        UpdateGroupLeaderFlag();
+        sGroupMgr->QueueOriginalGroupRejoin(GetGUID());
+        return;
+    }
+
+    FinishOriginalGroupRejoin();
+}
+
+void Player::FinishOriginalGroupRejoin()
+{
     if (Group* group = GetOriginalGroup())
     {
         m_group.link(group, this);

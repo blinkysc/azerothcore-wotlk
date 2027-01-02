@@ -44,6 +44,7 @@ public:
     void deactivate();
     bool activated();
     void update_finished();
+    static bool IsWorkerThread();
 
 private:
     enum class TaskType : uint8

@@ -1302,6 +1302,7 @@ void World::Update(uint32 diff)
         sMapMgr->Update(diff);
     }
 
+    sGroupMgr->ProcessPendingOriginalGroupRejoins();
     sGroupMgr->ProcessPendingEndRolls();
 
     {

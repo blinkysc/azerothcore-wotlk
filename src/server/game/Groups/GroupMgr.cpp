@@ -21,7 +21,13 @@
 #include "DatabaseEnv.h"
 #include "InstanceSaveMgr.h"
 #include "Log.h"
+#include "ObjectAccessor.h"
+#include "Player.h"
 #include "World.h"
+#include <algorithm>
+#include <mutex>
+#include <shared_mutex>
+#include <vector>
 
 GroupMgr::GroupMgr()
 {
@@ -85,6 +91,7 @@ ObjectGuid::LowType GroupMgr::GenerateGroupId()
 
 Group* GroupMgr::GetGroupByGUID(ObjectGuid::LowType groupId) const
 {
+    std::shared_lock lock(_groupStoreLock);
     GroupContainer::const_iterator itr = GroupStore.find(groupId);
     if (itr != GroupStore.end())
         return itr->second;
@@ -94,11 +101,13 @@ Group* GroupMgr::GetGroupByGUID(ObjectGuid::LowType groupId) const
 
 void GroupMgr::AddGroup(Group* group)
 {
+    std::unique_lock lock(_groupStoreLock);
     GroupStore[group->GetGUID().GetCounter()] = group;
 }
 
 void GroupMgr::RemoveGroup(Group* group)
 {
+    std::unique_lock lock(_groupStoreLock);
     GroupStore.erase(group->GetGUID().GetCounter());
 }
 
@@ -131,6 +140,53 @@ void GroupMgr::ProcessPendingEndRolls()
     for (PendingEndRoll const& entry : pending)
         if (Group* group = GetGroupByGUID(entry.GroupLowGuid))
             group->EndRoll(entry.LootSourceGuid);
+}
+
+void GroupMgr::QueueOriginalGroupRejoin(ObjectGuid playerGuid)
+{
+    if (playerGuid.IsEmpty())
+        return;
+
+    std::scoped_lock lock(_pendingOriginalGroupRejoinsLock);
+    auto& pending = _pendingOriginalGroupRejoins;
+    if (std::find(pending.begin(), pending.end(), playerGuid) == pending.end())
+        pending.push_back(playerGuid);
+}
+
+void GroupMgr::ProcessPendingOriginalGroupRejoins()
+{
+    std::vector<ObjectGuid> pending;
+    {
+        std::scoped_lock lock(_pendingOriginalGroupRejoinsLock);
+        if (_pendingOriginalGroupRejoins.empty())
+            return;
+
+        pending.swap(_pendingOriginalGroupRejoins);
+    }
+
+    for (ObjectGuid const& playerGuid : pending)
+    {
+        Player* player = ObjectAccessor::FindConnectedPlayer(playerGuid);
+        if (!player)
+            continue;
+
+        Group* group = player->GetGroup();
+        if (!group)
+        {
+            group = player->GetOriginalGroup();
+            if (!group)
+                continue;
+
+            player->FinishOriginalGroupRejoin();
+        }
+        else if (group->isBGGroup() || group->isBFGroup())
+            continue;
+
+        if (player->IsInWorld())
+            group->SendUpdateToPlayer(player->GetGUID());
+        else
+            player->ScheduleDelayedOperation(DELAYED_BG_GROUP_RESTORE);
+    }
 }
 
 void GroupMgr::LoadGroups()
