@@ -34,6 +34,7 @@
 #include "WorldConfig.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
+#include <ctime>
 #include <set>
 #include <utility>
 
@@ -400,14 +401,17 @@ void WorldSession::HandleMailMarkAsRead(WorldPacket& recvData)
 
     Player* player = _player;
     Mail* m = player->GetMail(mailId);
-    if (m && m->state != MAIL_STATE_DELETED)
-    {
-        if (player->unReadMails)
-            --player->unReadMails;
-        m->checked = m->checked | MAIL_CHECK_MASK_READ;
-        player->m_mailsUpdated = true;
-        m->state = MAIL_STATE_CHANGED;
-    }
+    time_t curTime = GameTime::GetGameTime().count();
+    if (!m || m->state == MAIL_STATE_DELETED || (m->checked & MAIL_CHECK_MASK_READ) ||
+        curTime < m->deliver_time || curTime > m->expire_time)
+        return;
+
+    if (player->unReadMails)
+        --player->unReadMails;
+
+    m->checked = m->checked | MAIL_CHECK_MASK_READ;
+    player->m_mailsUpdated = true;
+    m->state = MAIL_STATE_CHANGED;
 }
 
 //called when client deletes mail
