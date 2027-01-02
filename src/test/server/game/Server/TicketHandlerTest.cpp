@@ -140,6 +140,7 @@ protected:
         }
 
         CreatedTicketIds.clear();
+        sTicketMgr->SetStatus(true);
 
         if (Player)
             ObjectAccessor::RemoveObject<::Player>(Player);
@@ -210,6 +211,40 @@ TEST_F(TicketHandlerTest, SecondOpenTicketRepliesAlreadyExist)
     ASSERT_NE(followUp, nullptr);
     EXPECT_NE(followUp->GetId(), firstId);
     EXPECT_EQ(followUp->GetMessage(), "Follow-up issue");
+}
+
+TEST_F(TicketHandlerTest, DisabledQueueRepliesCreateError)
+{
+    sTicketMgr->SetStatus(false);
+
+    WorldPacket pkt = SendCreateTicket("Ticket while queue closed");
+
+    EXPECT_EQ(pkt.rpos(), pkt.size());
+    ASSERT_EQ(TicketPacketCapture::CreateResponses.size(), 1u);
+    EXPECT_EQ(TicketPacketCapture::CreateResponses[0], uint32(GMTICKET_RESPONSE_CREATE_ERROR));
+    EXPECT_EQ(sTicketMgr->GetTicketByPlayer(Player->GetGUID()), nullptr);
+}
+
+TEST_F(TicketHandlerTest, DisabledQueueFollowUpRepliesCreateError)
+{
+    SendCreateTicket("Initial issue");
+    ASSERT_EQ(TicketPacketCapture::CreateResponses.size(), 1u);
+    EXPECT_EQ(TicketPacketCapture::CreateResponses[0], uint32(GMTICKET_RESPONSE_CREATE_SUCCESS));
+
+    GmTicket* initial = sTicketMgr->GetTicketByPlayer(Player->GetGUID());
+    ASSERT_NE(initial, nullptr);
+    initial->SetCompleted();
+
+    sTicketMgr->SetStatus(false);
+    TicketPacketCapture::Clear();
+
+    WorldPacket followUp = SendCreateTicket("Need more help", 17, true);
+
+    EXPECT_EQ(followUp.rpos(), followUp.size());
+    ASSERT_EQ(TicketPacketCapture::CreateResponses.size(), 1u);
+    EXPECT_EQ(TicketPacketCapture::CreateResponses[0], uint32(GMTICKET_RESPONSE_CREATE_ERROR));
+    EXPECT_EQ(sTicketMgr->GetTicketByPlayer(Player->GetGUID()), initial);
+    EXPECT_FALSE(initial->IsClosed());
 }
 
 TEST_F(TicketHandlerTest, LagReportValidatesTypeMapAndCoordinates)

@@ -36,7 +36,13 @@ void WorldSession::HandleGMTicketCreateOpcode(WorldPacket& recvData)
 {
     // Don't accept tickets if the ticket queue is disabled. (Ticket UI is greyed out but not fully dependable)
     if (sTicketMgr->GetStatus() == GMTICKET_QUEUE_STATUS_DISABLED)
+    {
+        recvData.rfinish();
+        WorldPacket data(SMSG_GMTICKET_CREATE, 4);
+        data << uint32(GMTICKET_RESPONSE_CREATE_ERROR);
+        SendPacket(&data);
         return;
+    }
 
     if (GetPlayer()->GetLevel() < sWorld->getIntConfig(CONFIG_TICKET_LEVEL_REQ))
     {
