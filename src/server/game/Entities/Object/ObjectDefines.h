@@ -24,7 +24,7 @@
 #define INTERACTION_DISTANCE         5.5f
 #define ATTACK_DISTANCE              5.0f
 #define VISIBILITY_COMPENSATION      15.0f                  // increase searchers
-#define INSPECT_DISTANCE             28.0f
+#define INSPECT_DISTANCE             31.0f                  // center-to-center (30 yd limit plus movement slack)
 // Include large targets whose origins lie across a cell border.
 #define SPELL_SEARCHER_COMPENSATION  40.0f
 #define TRADE_DISTANCE               11.11f

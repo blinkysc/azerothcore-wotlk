@@ -42,10 +42,8 @@ void WorldSession::HandleInspectArenaTeamsOpcode(WorldPacket& recvData)
         return;
     }
 
-    if (!GetPlayer()->IsWithinDistInMap(player, INSPECT_DISTANCE, false))
-    {
+    if (!GetPlayer()->IsWithinDistInMap(player, INSPECT_DISTANCE, false, false, false))
         return;
-    }
 
     if (GetPlayer()->IsValidAttackTarget(player))
     {

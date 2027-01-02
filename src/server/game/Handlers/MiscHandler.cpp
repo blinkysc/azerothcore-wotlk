@@ -44,6 +44,7 @@
 #include "MoveSpline.h"
 #include "Object.h"
 #include "ObjectAccessor.h"
+#include "ObjectDefines.h"
 #include "ObjectMgr.h"
 #include "Opcodes.h"
 #include "OutdoorPvP.h"
@@ -1081,10 +1082,8 @@ void WorldSession::HandleInspectOpcode(WorldPacket& recv_data)
         return;
     }
 
-    if (!GetPlayer()->IsWithinDistInMap(player, INSPECT_DISTANCE, false))
-    {
+    if (!GetPlayer()->IsWithinDistInMap(player, INSPECT_DISTANCE, false, false, false))
         return;
-    }
 
     if (GetPlayer()->IsValidAttackTarget(player))
     {
@@ -1123,10 +1122,8 @@ void WorldSession::HandleInspectHonorStatsOpcode(WorldPacket& recv_data)
         return;
     }
 
-    if (!GetPlayer()->IsWithinDistInMap(player, INSPECT_DISTANCE, false))
-    {
+    if (!GetPlayer()->IsWithinDistInMap(player, INSPECT_DISTANCE, false, false, false))
         return;
-    }
 
     if (GetPlayer()->IsValidAttackTarget(player))
     {
@@ -1842,10 +1839,8 @@ void WorldSession::HandleQueryInspectAchievements(WorldPacket& recv_data)
         return;
     }
 
-    if (!GetPlayer()->IsWithinDistInMap(player, INSPECT_DISTANCE, false))
-    {
+    if (!GetPlayer()->IsWithinDistInMap(player, INSPECT_DISTANCE, false, false, false))
         return;
-    }
 
     if (GetPlayer()->IsValidAttackTarget(player))
     {
