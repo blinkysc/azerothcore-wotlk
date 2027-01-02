@@ -725,7 +725,8 @@ void PathGenerator::BuildPointPath(float const* startPoint, float const* endPoin
     }
 
     // Special case with start and end positions very close to each other
-    if (_polyLength == 1 && pointCount == 1 && !(dtResult & DT_SLOPE_TOO_STEEP))
+    if (_polyLength == 1 && pointCount == 1 && (_forceDestination || !(_type & PATHFIND_INCOMPLETE))
+        && !(dtResult & DT_SLOPE_TOO_STEEP))
     {
         // First point is start position, append end position
         dtVcopy(&pathPoints[1 * VERTEX_SIZE], endPoint);
@@ -1014,7 +1015,7 @@ dtStatus PathGenerator::FindSmoothPath(float const* startPos, float const* endPo
 
     float iterPos[VERTEX_SIZE], targetPos[VERTEX_SIZE];
 
-    if (polyPathSize > 1)
+    if (polyPathSize > 1 || ((_type & PATHFIND_INCOMPLETE) && !_forceDestination))
     {
         // Pick the closest points on poly border
         if (dtStatusFailed(_navMeshQuery->closestPointOnPolyBoundary(polys[0], startPos, iterPos)))

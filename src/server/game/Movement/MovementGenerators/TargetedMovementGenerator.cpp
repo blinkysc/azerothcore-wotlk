@@ -122,7 +122,8 @@ void ChaseMovementGenerator<T>::DistanceYourself(T* owner, float distance)
 
 // Whether the owner could attack its target while standing at the given position
 template<class T>
-bool ChaseMovementGenerator<T>::IsTargetInReachFrom(Creature const* owner, G3D::Vector3 const& pos) const
+bool ChaseMovementGenerator<T>::IsTargetInReachFrom(Creature const* owner, G3D::Vector3 const& pos,
+    bool standsStill /*= false*/) const
 {
     Unit const* target = GetTarget();
     float const meleeRange = owner->GetMeleeRange(target);
@@ -134,7 +135,7 @@ bool ChaseMovementGenerator<T>::IsTargetInReachFrom(Creature const* owner, G3D::
     }
 
     // fliers are not bound to the height their path ends at
-    if (owner->CanFly())
+    if (!standsStill && owner->CanFly())
         return target->GetExactDist2dSq(pos.x, pos.y) <= G3D::square(meleeRange);
 
     return target->GetExactDistSq(pos.x, pos.y, pos.z) <= G3D::square(meleeRange);
@@ -272,10 +273,16 @@ bool ChaseMovementGenerator<T>::DispatchSplineToPosition(T* owner, float x, floa
         _fallbackPositioning = false;
         if (cOwner)
         {
-            SetTargetUnreachable(cOwner);
+            if (IsTargetInReachFrom(cOwner, cOwner->GetPosition(), true)
+                && cOwner->IsWithinLOSInMap(GetTarget()))
+                cOwner->SetCannotReachTarget();
+            else
+            {
+                SetTargetUnreachable(cOwner);
 
-            if (cOwner->IsPet() || cOwner->IsControlledByPlayer())
-                cOwner->AttackStop();
+                if (cOwner->IsPet() || cOwner->IsControlledByPlayer())
+                    cOwner->AttackStop();
+            }
         }
 
         owner->StopMoving();

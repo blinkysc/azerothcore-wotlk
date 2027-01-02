@@ -73,7 +73,7 @@ private:
         Optional<bool>& withinLOS);
 
     bool IsMeleeChase() const { return !_range || _range->MaxRange <= CONTACT_DISTANCE; }
-    bool IsTargetInReachFrom(Creature const* owner, G3D::Vector3 const& pos) const;
+    bool IsTargetInReachFrom(Creature const* owner, G3D::Vector3 const& pos, bool standsStill = false) const;
     bool IsDeadEnd(Creature const* owner, G3D::Vector3 const& pos) const;
     bool NeedsOnlyPath(Creature const* owner) const;
     void SetTargetUnreachable(Creature* owner);
