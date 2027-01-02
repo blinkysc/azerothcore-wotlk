@@ -242,7 +242,12 @@ Unit* DynamicObject::GetRestorableOldFarsight(Player const* caster) const
 
     Unit* farsightObject = ObjectAccessor::GetUnit(*caster, _oldFarsightGUID);
     if (!farsightObject || !farsightObject->IsInWorld() || farsightObject->IsDuringRemoveFromWorld() ||
-        !farsightObject->IsAlive() || !farsightObject->HasAuraTypeWithCaster(SPELL_AURA_BIND_SIGHT, caster->GetGUID()))
+        !farsightObject->IsAlive())
+        return nullptr;
+
+    // A vehicle or possessed unit that the player moves is a viewpoint too, without an aura.
+    if (caster->m_mover != farsightObject &&
+        !farsightObject->HasAuraTypeWithCaster(SPELL_AURA_BIND_SIGHT, caster->GetGUID()))
         return nullptr;
 
     return farsightObject;

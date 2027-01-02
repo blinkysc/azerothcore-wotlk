@@ -48,6 +48,7 @@ constexpr uint32 SPELL_FAR_SIGHT = 6196;
 constexpr uint32 SPELL_BIND_SIGHT = 6277;
 constexpr uint32 NPC_SENTRY_TOTEM = 3968;
 constexpr uint32 NPC_LANDMARK = 31144;
+constexpr uint32 NPC_HOVER_DISK = 30248;
 constexpr float TEST_VISIBILITY_RANGE = 90.0f;
 
 class FarSightTestPlayer : public TestPlayer
@@ -387,4 +388,33 @@ TEST_F(FarSightViewpointTest, FarSightOpcodeDoesNotRestoreKilledSentryTotem)
     EXPECT_TRUE(player->HaveAtClient(npcAtPlayer));
     EXPECT_FALSE(player->HaveAtClient(npcAtFar));
     EXPECT_FALSE(player->HaveAtClient(npcAtTotem));
+}
+
+TEST_F(FarSightViewpointTest, EndingFarSightGivesTheControlledVehicleBack)
+{
+    FarSightTestPlayer* player = SpawnPlayer(7, 0.0f, 0.0f);
+    TestCreature* disk = SpawnCreature(70, NPC_HOVER_DISK, 0.0f, 0.0f);
+
+    disk->SetCharmerGUID(player->GetGUID());
+    player->SetClientControl(disk, true);
+    ASSERT_EQ(player->GetGuidValue(PLAYER_FARSIGHT), disk->GetGUID());
+
+    DynamicObject* farSight = CreateFarSight(player, 107, 200.0f, 0.0f, false);
+    ASSERT_NE(farSight, nullptr);
+    ASSERT_EQ(player->GetGuidValue(PLAYER_FARSIGHT), farSight->GetGUID());
+
+    farSight->Remove();
+    EXPECT_EQ(player->GetGuidValue(PLAYER_FARSIGHT), disk->GetGUID());
+    EXPECT_EQ(player->GetSeer(), disk);
+
+    // A unit that the player does not move any more is not restored, even if it is still charmed
+    farSight = CreateFarSight(player, 108, 200.0f, 0.0f, false);
+    ASSERT_NE(farSight, nullptr);
+    player->SetClientControl(disk, false);
+    player->SetClientControl(player, true);
+    farSight->Remove();
+    EXPECT_FALSE(player->GetGuidValue(PLAYER_FARSIGHT));
+    EXPECT_EQ(player->GetSeer(), player);
+
+    disk->SetCharmerGUID(ObjectGuid::Empty);
 }
