@@ -918,3 +918,31 @@ TEST_F(DynamicMMapTileBuilderTest, MissingVmapsKeepTheOldTile)
 
     instance.RemoveGameObjectModel(*bridge);
 }
+
+TEST_F(DynamicMMapTileBuilderTest, DamagedVmapsKeepTheOldTile)
+{
+    Map parent(MAP_GUNDRAK, 0, DUNGEON_DIFFICULTY_NORMAL, nullptr);
+    Map instance(MAP_GUNDRAK, 1, DUNGEON_DIFFICULTY_NORMAL, &parent);
+    instance.EnsureGridCreated(GridCoord(TEST_GRID_X, TEST_GRID_Y));
+
+    dtNavMesh const* navMesh = instance.GetMapCollisionData().GetMMapData().GetNavMesh();
+    ASSERT_NE(navMesh, nullptr);
+    dtTileRef tileRef = navMesh->getTileRefAt(0, 0, 0);
+    ASSERT_NE(tileRef, 0u);
+
+    BridgeOwnerState state;
+    state.Scale = 1.7f; // large enough for a navmesh tile of its own
+    std::unique_ptr<GameObjectModel> bridge = CreateBridgeModel(&state);
+    ASSERT_NE(bridge, nullptr);
+    instance.InsertGameObjectModel(*bridge);
+
+    // The header is fine, the tree behind it is cut off.
+    std::filesystem::path const vmtree =
+        _dataDir / "vmaps" / Acore::StringFormat("{:03}.vmtree", uint32(MAP_GUNDRAK));
+    std::filesystem::resize_file(vmtree, 8 + 1 + 4);
+
+    instance.RequestRebuildNavMeshOnGameObjectModelChange(*bridge);
+    EXPECT_FALSE(WaitForTileSwap(instance, tileRef, 2000));
+
+    instance.RemoveGameObjectModel(*bridge);
+}

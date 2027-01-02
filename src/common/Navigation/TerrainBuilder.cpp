@@ -700,14 +700,18 @@ namespace MMAP
             return false;
 
         staticTree->LoadMapTile(tileX, tileY);
+        return loadVMap(*staticTree, meshData);
+    }
 
+    bool TerrainBuilder::loadVMap(VMAP::StaticMapTree& mapTree, MeshData& meshData)
+    {
         bool retval = false;
 
         do
         {
             VMAP::ModelInstance* models = nullptr;
             uint32 count = 0;
-            staticTree->GetModelInstances(models, count);
+            mapTree.GetModelInstances(models, count);
 
             if (!models)
                 break;

@@ -308,6 +308,9 @@ namespace VMAP
             ++spawnIndex;
         }
 
+        if (!iIsTiled && spawnIndex != iNTreeValues) // cut off
+            success = false;
+
         fclose(rf);
         return success;
     }

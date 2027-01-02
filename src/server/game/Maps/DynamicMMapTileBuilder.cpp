@@ -20,7 +20,6 @@
 #include "DisableMgr.h"
 #include "DynamicTree.h"
 #include "GameObjectModel.h"
-#include "IVMapMgr.h"
 #include "Log.h"
 #include "MMapMgr.h"
 #include "Map.h"
@@ -44,7 +43,6 @@
 #include <cstddef>
 #include <deque>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -172,22 +170,21 @@ namespace
                                            tileHeader, item.DataPath))
             return {};
 
-        // Without the walls of the map the old tile is better than a new one.
-        std::filesystem::path const vmapsPath = std::filesystem::path(item.DataPath) / "vmaps";
-        std::ifstream const mapTree(vmapsPath / VMAP::VMapMgr2::getMapFileName(mapId), std::ios::binary);
-        if (!mapTree || VMAP::StaticMapTree::CanLoadMap(vmapsPath.string(), mapId, gridX, gridY) ==
-            VMAP::LoadResult::VersionMismatch)
-        {
-            LOG_ERROR("maps", "Navmesh tile {:03} [{:02},{:02}] not rebuilt: vmaps missing or outdated",
-                      mapId, gridX, gridY);
-            return {};
-        }
-
         MMAP::TerrainBuilder terrainBuilder(item.DataPath, tileHeader.usesLiquids == 0);
         MMAP::MeshData meshData;
+        {
+            // Without the walls of the map the old tile is better than a new one.
+            VMAP::StaticMapTree mapTree(mapId, (std::filesystem::path(item.DataPath) / "vmaps").string());
+            if (!mapTree.InitMap(VMAP::VMapMgr2::getMapFileName(mapId)) || !mapTree.LoadMapTile(gridX, gridY))
+            {
+                LOG_ERROR("maps", "Navmesh tile {:03} [{:02},{:02}] not rebuilt: vmaps missing or damaged",
+                          mapId, gridX, gridY);
+                return {};
+            }
 
-        terrainBuilder.loadMap(mapId, tileX, tileY, meshData);
-        terrainBuilder.loadVMap(mapId, gridX, gridY, meshData);
+            terrainBuilder.loadMap(mapId, tileX, tileY, meshData);
+            MMAP::TerrainBuilder::loadVMap(mapTree, meshData);
+        }
 
         G3D::Matrix3 const mirrorXY(-1.0f, 0.0f, 0.0f,
                                      0.0f, -1.0f, 0.0f,

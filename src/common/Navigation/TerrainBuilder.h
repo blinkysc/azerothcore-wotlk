@@ -26,6 +26,11 @@
 #include <string>
 #include <vector>
 
+namespace VMAP
+{
+    class StaticMapTree;
+}
+
 namespace MMAP
 {
     enum Spot
@@ -80,6 +85,7 @@ namespace MMAP
 
         void loadMap(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData);
         bool loadVMap(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData);
+        static bool loadVMap(VMAP::StaticMapTree& mapTree, MeshData& meshData);
         static void loadVMapModel(VMAP::WorldModel const& worldModel, G3D::Vector3 const& position,
                                   G3D::Matrix3 const& rotation, float scale, bool isM2, MeshData& meshData);
         void loadOffMeshConnections(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData, std::vector<std::string> const& offMeshLines);
