@@ -10816,8 +10816,75 @@ bool Player::ActivateTaxiPathTo(std::vector<uint32> const& nodes, Creature* npc 
             return false;
         }
     }
+
+    uint32 sourcenode = nodes[0];
+
+    // starting node: a flight master's flights start at its own node, the one SendTaxiMenu sent to the client
+    TaxiNodesEntry const* node = sTaxiNodesStore.LookupEntry(sourcenode);
+    if (!node || (npc && sourcenode != sObjectMgr->GetNearestTaxiNode(*npc, GetTeamId(true))))
+    {
+        GetSession()->SendActivateTaxiReply(ERR_TAXINOSUCHPATH);
+        return false;
+    }
+
+    // check route and price before changing player state
+    uint32 sourcepath = 0;
+    uint32 totalcost = 0;
+    uint32 firstcost = 0;
+    float discount = npc ? GetReputationPriceDiscount(npc) : 1.0f;
+
+    uint32 prevnode = sourcenode;
+    uint32 lastnode = 0;
+
+    for (uint32 i = 1; i < nodes.size(); ++i)
+    {
+        uint32 path, cost;
+
+        lastnode = nodes[i];
+        sObjectMgr->GetTaxiPath(prevnode, lastnode, path, cost);
+
+        if (!path)
+            return false;
+
+        // each hop is rounded on its own, as the client prices the route
+        uint32 hopcost = PlayerTaxi::GetDiscountedHopCost(cost, discount);
+        totalcost += hopcost;
+        if (i == 1)
+            firstcost = hopcost;
+
+        if (prevnode == sourcenode)
+            sourcepath = path;
+
+        prevnode = lastnode;
+    }
+
+    // get mount model (in case non taximaster (npc == nullptr) allow more wide lookup)
+    //
+    // Hack-Fix for Alliance not being able to use Acherus taxi. There is
+    // only one mount ID for both sides. Probably not good to use 315 in case DBC nodes
+    // change but I couldn't find a suitable alternative. OK to use class because only DK
+    // can use this taxi.
+    uint32 mount_display_id = sObjectMgr->GetTaxiMountDisplayId(sourcenode, GetTeamId(true), npc == nullptr || (sourcenode == 315 && IsClass(CLASS_DEATH_KNIGHT, CLASS_CONTEXT_TAXI)));
+
+    // in spell case allow 0 model
+    if ((mount_display_id == 0 && spellid == 0) || sourcepath == 0)
+    {
+        GetSession()->SendActivateTaxiReply(ERR_TAXIUNSPECIFIEDSERVERERROR);
+        return false;
+    }
+
+    uint32 money = GetMoney();
+
+    if (money < totalcost)
+    {
+        GetSession()->SendActivateTaxiReply(ERR_TAXINOTENOUGHMONEY);
+        return false;
+    }
+
+    // Prepare to flight start now
+
     // cast case or scripted call case
-    else
+    if (!npc)
     {
         RemoveAurasByType(SPELL_AURA_MOUNTED);
 
@@ -10835,18 +10902,6 @@ bool Player::ActivateTaxiPathTo(std::vector<uint32> const& nodes, Creature* npc 
                 InterruptSpell(CURRENT_CHANNELED_SPELL, true);
     }
 
-    uint32 sourcenode = nodes[0];
-
-    // starting node: a flight master's flights start at its own node, the one SendTaxiMenu sent to the client
-    TaxiNodesEntry const* node = sTaxiNodesStore.LookupEntry(sourcenode);
-    if (!node || (npc && sourcenode != sObjectMgr->GetNearestTaxiNode(*npc, GetTeamId(true))))
-    {
-        GetSession()->SendActivateTaxiReply(ERR_TAXINOSUCHPATH);
-        return false;
-    }
-
-    // Prepare to flight start now
-
     // stop combat at start taxi flight if any
     CombatStop();
 
@@ -10860,74 +10915,10 @@ bool Player::ActivateTaxiPathTo(std::vector<uint32> const& nodes, Creature* npc 
     // clean not finished taxi path if any
     m_taxi.ClearTaxiDestinations();
 
-    // 0 element current node
-    m_taxi.AddTaxiDestination(sourcenode);
-
-    // fill destinations path tail
-    uint32 sourcepath = 0;
-    uint32 totalcost = 0;
-    uint32 firstcost = 0;
-    float discount = npc ? GetReputationPriceDiscount(npc) : 1.0f;
-
-    uint32 prevnode = sourcenode;
-    uint32 lastnode = 0;
-
-    for (uint32 i = 1; i < nodes.size(); ++i)
-    {
-        uint32 path, cost;
-
-        lastnode = nodes[i];
-        sObjectMgr->GetTaxiPath(prevnode, lastnode, path, cost);
-
-        if (!path)
-        {
-            m_taxi.ClearTaxiDestinations();
-            return false;
-        }
-
-        // each hop is rounded on its own, as the client prices the route
-        uint32 hopcost = PlayerTaxi::GetDiscountedHopCost(cost, discount);
-        totalcost += hopcost;
-        if (i == 1)
-            firstcost = hopcost;
-
-        if (prevnode == sourcenode)
-            sourcepath = path;
-
-        m_taxi.AddTaxiDestination(lastnode);
-
-        prevnode = lastnode;
-    }
-
-    // get mount model (in case non taximaster (npc == nullptr) allow more wide lookup)
-    //
-    // Hack-Fix for Alliance not being able to use Acherus taxi. There is
-    // only one mount ID for both sides. Probably not good to use 315 in case DBC nodes
-    // change but I couldn't find a suitable alternative. OK to use class because only DK
-    // can use this taxi.
-    uint32 mount_display_id = sObjectMgr->GetTaxiMountDisplayId(sourcenode, GetTeamId(true), npc == nullptr || (sourcenode == 315 && IsClass(CLASS_DEATH_KNIGHT, CLASS_CONTEXT_TAXI)));
-
-    // in spell case allow 0 model
-    if ((mount_display_id == 0 && spellid == 0) || sourcepath == 0)
-    {
-        GetSession()->SendActivateTaxiReply(ERR_TAXIUNSPECIFIEDSERVERERROR);
-        m_taxi.ClearTaxiDestinations();
-        return false;
-    }
-
-    uint32 money = GetMoney();
-
     if (npc)
         m_taxi.SetFlightMasterFactionTemplateId(npc->GetFaction());
     else
         m_taxi.SetFlightMasterFactionTemplateId(0);
-
-    if (money < totalcost)
-    {
-        GetSession()->SendActivateTaxiReply(ERR_TAXINOTENOUGHMONEY);
-        m_taxi.ClearTaxiDestinations();
-        return false;
-    }
 
     //Checks and preparations done, DO FLIGHT
     UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_FLIGHT_PATHS_TAKEN, 1);
@@ -10939,7 +10930,6 @@ bool Player::ActivateTaxiPathTo(std::vector<uint32> const& nodes, Creature* npc 
     if ((sWorld->getIntConfig(CONFIG_INSTANT_TAXI) == 1 || (sWorld->getIntConfig(CONFIG_INSTANT_TAXI) == 2 && m_isInstantFlightOn)) && !spellid)
     {
         TaxiNodesEntry const* lastPathNode = sTaxiNodesStore.LookupEntry(nodes[nodes.size() - 1]);
-        m_taxi.ClearTaxiDestinations();
         ModifyMoney(-(int32)totalcost);
         UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GOLD_SPENT_FOR_TRAVELLING, totalcost);
         _movementMgr->TeleportTo(lastPathNode->map_id, lastPathNode->x, lastPathNode->y, lastPathNode->z, GetOrientation());
@@ -10947,6 +10937,9 @@ bool Player::ActivateTaxiPathTo(std::vector<uint32> const& nodes, Creature* npc 
     }
     else
     {
+        for (uint32 dest : nodes)
+            m_taxi.AddTaxiDestination(dest);
+
         m_flightSpellActivated = spellid;
         ModifyMoney(-(int32)firstcost);
         UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GOLD_SPENT_FOR_TRAVELLING, firstcost);

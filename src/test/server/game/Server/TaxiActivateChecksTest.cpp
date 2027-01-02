@@ -16,15 +16,24 @@
  */
 
 // Game headers before IntegrationTestFixture.h (which pulls in using namespace testing).
+#include "Creature.h"
+#include "CreatureData.h"
 #include "DBCStores.h"
+#include "DBCStructure.h"
+#include "Map.h"
 #include "MovementGenerator.h"
 #include "ObjectAccessor.h"
+#include "ObjectGuid.h"
 #include "Opcodes.h"
+#include "Player.h"
 #include "PlayerMovementMgr.h"
+#include "PlayerTaxi.h"
 #include "ScriptDefines/ServerScript.h"
+#include "SharedDefines.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
 #include "IntegrationTestFixture.h"
+#include <deque>
 #include <initializer_list>
 #include <vector>
 
@@ -150,6 +159,15 @@ protected:
         TaxiReplyCapture::Capturing = false;
         TaxiReplyCapture::Replies.clear();
 
+        if (Actor && Actor->GetTradeData())
+            Actor->TradeCancel(false);
+
+        if (Peer)
+        {
+            ObjectAccessor::RemoveObject<Player>(Peer);
+            Peer = nullptr;
+        }
+
         ObjectAccessor::RemoveObject<Player>(Actor);
 
         GetTestMap()->GetObjectsStore().Remove<Creature>(FlightMaster->GetGUID());
@@ -197,9 +215,28 @@ protected:
         Actor->GetSession()->HandleActivateTaxiExpressOpcode(pkt);
     }
 
+    void OpenTradeWithPeer()
+    {
+        Peer = CreateTestPlayer(9902, "TaxiPeer");
+        Peer->SetFaction(TEST_FACTION_HOSTILE_TO_MONSTERS);
+        Peer->SetMaxHealth(1000);
+        Peer->SetHealth(1000);
+        Peer->SetLevel(30);
+        Peer->Relocate(100.0f, 100.0f, 0.0f, 0.0f);
+        ObjectAccessor::AddObject<Player>(Peer);
+
+        WorldPacket initPkt(CMSG_INITIATE_TRADE, 8);
+        initPkt << Peer->GetGUID();
+        Actor->GetSession()->HandleInitiateTradeOpcode(initPkt);
+
+        WorldPacket beginPkt(CMSG_BEGIN_TRADE, 0);
+        Peer->GetSession()->HandleBeginTradeOpcode(beginPkt);
+    }
+
     static std::vector<uint32> const& Replies() { return TaxiReplyCapture::Replies; }
 
     TestPlayer* Actor = nullptr;
+    TestPlayer* Peer = nullptr;
     TestFlightMaster* FlightMaster = nullptr;
 
 private:
@@ -261,4 +298,53 @@ TEST_F(TaxiActivateChecksTest, OnlyAStartedFlightAllowsTeleport)
 
     EXPECT_TRUE(Actor->ActivateTaxiPathTo({ NODE_HERE, NODE_DESTINATION }, FlightMaster, 1));
     EXPECT_TRUE(Actor->GetMovementMgr().CanTeleport());
+}
+
+// A refused fare leaves trade, taxi destinations and flight master faction untouched; paying for it clears them.
+TEST_F(TaxiActivateChecksTest, RefusedForMoneyKeepsPlayerState)
+{
+    OpenTradeWithPeer();
+    ASSERT_NE(Actor->GetTradeData(), nullptr);
+
+    Actor->m_taxi.AddTaxiDestination(NODE_ELSEWHERE);
+    Actor->m_taxi.AddTaxiDestination(NODE_DESTINATION);
+    Actor->m_taxi.SetFlightMasterFactionTemplateId(TEST_FACTION_HOSTILE_TO_ALL);
+    Actor->SetMoney(COST_FROM_HERE - 1);
+
+    EXPECT_FALSE(Actor->ActivateTaxiPathTo({ NODE_HERE, NODE_DESTINATION }, FlightMaster, 1));
+    ASSERT_EQ(Replies().size(), 1u);
+    EXPECT_EQ(Replies()[0], uint32(ERR_TAXINOTENOUGHMONEY));
+    EXPECT_NE(Actor->GetTradeData(), nullptr);
+    EXPECT_EQ(Actor->m_taxi.GetPath(), (std::deque<uint32>{ NODE_ELSEWHERE, NODE_DESTINATION }));
+    ASSERT_NE(Actor->m_taxi.GetFlightMasterFactionTemplate(), nullptr);
+    EXPECT_EQ(Actor->m_taxi.GetFlightMasterFactionTemplate()->ID, TEST_FACTION_HOSTILE_TO_ALL);
+
+    Actor->SetMoney(COST_FROM_HERE);
+
+    EXPECT_TRUE(Actor->ActivateTaxiPathTo({ NODE_HERE, NODE_DESTINATION }, FlightMaster, 1));
+    ASSERT_EQ(Replies().size(), 2u);
+    EXPECT_EQ(Replies()[1], uint32(ERR_TAXIOK));
+    EXPECT_EQ(Actor->GetTradeData(), nullptr);
+    EXPECT_EQ(Actor->m_taxi.GetPath(), (std::deque<uint32>{ NODE_HERE, NODE_DESTINATION }));
+    ASSERT_NE(Actor->m_taxi.GetFlightMasterFactionTemplate(), nullptr);
+    EXPECT_EQ(Actor->m_taxi.GetFlightMasterFactionTemplate()->ID, TEST_FACTION_HOSTILE_TO_MONSTERS);
+}
+
+// A missing route fails before changing trade or taxi state.
+TEST_F(TaxiActivateChecksTest, MissingRouteKeepsPlayerState)
+{
+    OpenTradeWithPeer();
+    ASSERT_NE(Actor->GetTradeData(), nullptr);
+
+    Actor->m_taxi.AddTaxiDestination(NODE_ELSEWHERE);
+    Actor->m_taxi.AddTaxiDestination(NODE_DESTINATION);
+    Actor->m_taxi.SetFlightMasterFactionTemplateId(TEST_FACTION_HOSTILE_TO_ALL);
+    Actor->SetMoney(10000);
+
+    EXPECT_FALSE(Actor->ActivateTaxiPathTo({ NODE_HERE, NODE_ELSEWHERE }, FlightMaster, 1));
+    EXPECT_TRUE(Replies().empty());
+    EXPECT_NE(Actor->GetTradeData(), nullptr);
+    EXPECT_EQ(Actor->m_taxi.GetPath(), (std::deque<uint32>{ NODE_ELSEWHERE, NODE_DESTINATION }));
+    ASSERT_NE(Actor->m_taxi.GetFlightMasterFactionTemplate(), nullptr);
+    EXPECT_EQ(Actor->m_taxi.GetFlightMasterFactionTemplate()->ID, TEST_FACTION_HOSTILE_TO_ALL);
 }
