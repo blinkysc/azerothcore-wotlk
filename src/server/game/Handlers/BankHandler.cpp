@@ -17,6 +17,7 @@
 
 #include "BankPackets.h"
 #include "DBCStores.h"
+#include "DBCStructure.h"
 #include "Item.h"
 #include "Log.h"
 #include "Player.h"
@@ -158,7 +159,9 @@ void WorldSession::HandleBuyBankSlotOpcode(WorldPackets::Bank::BuyBankSlot& buyB
     // next slot
     ++slot;
 
-    BankBagSlotPricesEntry const* slotEntry = sBankBagSlotPricesStore.LookupEntry(slot);
+    BankBagSlotPricesEntry const* slotEntry = slot <= (BANK_SLOT_BAG_END - BANK_SLOT_BAG_START)
+        ? sBankBagSlotPricesStore.LookupEntry(slot)
+        : nullptr;
 
     if (!slotEntry)
     {
