@@ -15,6 +15,7 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "Bag.h"
 #include "Common.h"
 #include "ConditionMgr.h"
 #include "DBCEnums.h"
@@ -1233,6 +1234,64 @@ void WorldSession::HandleWrapItemOpcode(WorldPackets::Item::WrapItem& packet)
         }
     }
 
+    uint32 giftEntry = gift->GetEntry();
+    switch (giftEntry)
+    {
+        case 5042:
+            giftEntry = 5043;
+            break;
+        case 5048:
+            giftEntry = 5044;
+            break;
+        case 17303:
+            giftEntry = 17302;
+            break;
+        case 17304:
+            giftEntry = 17305;
+            break;
+        case 17307:
+            giftEntry = 17308;
+            break;
+        case 21830:
+            giftEntry = 21831;
+            break;
+    }
+
+    ItemTemplate const* giftProto = sObjectMgr->GetItemTemplate(giftEntry);
+    if (!giftProto)
+    {
+        _player->SendEquipError(EQUIP_ERR_ITEM_NOT_FOUND, gift, nullptr);
+        return;
+    }
+
+    // the finished gift must be allowed in the slot of the item
+    if (packet.ItemBag == INVENTORY_SLOT_BAG_0)
+    {
+        if (packet.ItemSlot >= KEYRING_SLOT_START &&
+            uint32(packet.ItemSlot) < KEYRING_SLOT_START + _player->GetMaxKeyringSize() &&
+            !(giftProto->BagFamily & BAG_FAMILY_MASK_KEYS))
+        {
+            _player->SendEquipError(EQUIP_ERR_ITEM_DOESNT_GO_INTO_BAG, item, nullptr);
+            return;
+        }
+
+        if (packet.ItemSlot >= CURRENCYTOKEN_SLOT_START && packet.ItemSlot < CURRENCYTOKEN_SLOT_END &&
+            !giftProto->IsCurrencyToken())
+        {
+            _player->SendEquipError(EQUIP_ERR_ITEM_DOESNT_GO_INTO_BAG, item, nullptr);
+            return;
+        }
+    }
+    else
+    {
+        Bag* itemBag = _player->GetBagByPos(packet.ItemBag);
+        if (!itemBag || !ItemCanGoIntoBag(giftProto, itemBag->GetTemplate()))
+        {
+            _player->SendEquipError(EQUIP_ERR_ITEM_DOESNT_GO_INTO_BAG2, item, nullptr, 0, 0, packet.ItemBag);
+            return;
+        }
+    }
+
     CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
 
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_CHAR_GIFT);
@@ -1242,29 +1301,7 @@ void WorldSession::HandleWrapItemOpcode(WorldPackets::Item::WrapItem& packet)
     stmt->SetData(3, item->GetUInt32Value(ITEM_FIELD_FLAGS));
     trans->Append(stmt);
 
-    item->SetEntry(gift->GetEntry());
-
-    switch (item->GetEntry())
-    {
-        case 5042:
-            item->SetEntry(5043);
-            break;
-        case 5048:
-            item->SetEntry(5044);
-            break;
-        case 17303:
-            item->SetEntry(17302);
-            break;
-        case 17304:
-            item->SetEntry(17305);
-            break;
-        case 17307:
-            item->SetEntry(17308);
-            break;
-        case 21830:
-            item->SetEntry(21831);
-            break;
-    }
+    item->SetEntry(giftEntry);
     item->SetGuidValue(ITEM_FIELD_GIFTCREATOR, _player->GetGUID());
     item->SetUInt32Value(ITEM_FIELD_FLAGS, ITEM_FIELD_FLAG_WRAPPED);
     item->SetState(ITEM_CHANGED, _player);
