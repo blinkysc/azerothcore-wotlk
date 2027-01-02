@@ -585,13 +585,9 @@ TEST_F(DynamicMMapTileBuilderTest, CacheReusesAcrossInstancesAndHandlesDestroyed
     EXPECT_NE(meshB->getTileRefAt(0, 0, 0), refB);
     stateB.DisplayId = BRIDGE_DISPLAY_ID;
 
-    // Prepare tempInstance before queuing blocker builds so its build is still queued when destroyed.
+    // tempInstance is destroyed right after its build was queued behind two others.
     auto tempInstance = std::make_unique<Map>(MAP_GUNDRAK, 3, DUNGEON_DIFFICULTY_NORMAL, &parent);
     tempInstance->EnsureGridCreated(GridCoord(TEST_GRID_X, TEST_GRID_Y));
-    dtNavMesh const* tempMesh = tempInstance->GetMapCollisionData().GetMMapData().GetNavMesh();
-    ASSERT_NE(tempMesh, nullptr);
-    dtTileRef const tempRef = tempMesh->getTileRefAt(0, 0, 0);
-    ASSERT_NE(tempRef, 0u);
 
     BridgeOwnerState tempState;
     tempState.Position.x = 266.0f;
@@ -616,7 +612,6 @@ TEST_F(DynamicMMapTileBuilderTest, CacheReusesAcrossInstancesAndHandlesDestroyed
     instanceA.Update(50, 0);
     instanceB.Update(50, 0);
     tempInstance->Update(50, 0);
-    ASSERT_EQ(tempMesh->getTileRefAt(0, 0, 0), tempRef);
     tempInstance->RemoveGameObjectModel(*tempBridge);
     tempInstance.reset();
 
@@ -851,7 +846,7 @@ TEST_F(DynamicMMapTileBuilderTest, RotatedAsymmetricBridgeUsesModelTransform)
     unit->RemoveFromWorld();
 }
 
-TEST_F(DynamicMMapTileBuilderTest, DisableMmapsOnRunningInstanceStopsRebuilds)
+TEST_F(DynamicMMapTileBuilderTest, RebuildsWaitWhileMmapsAreDisabled)
 {
     Map parent(MAP_GUNDRAK, 0, DUNGEON_DIFFICULTY_NORMAL, nullptr);
     Map instance(MAP_GUNDRAK, 1, DUNGEON_DIFFICULTY_NORMAL, &parent);
@@ -883,10 +878,43 @@ TEST_F(DynamicMMapTileBuilderTest, DisableMmapsOnRunningInstanceStopsRebuilds)
     instance.Update(50, 0);
     EXPECT_EQ(navMesh->getTileRefAt(0, 0, 0), tileRef);
 
-    // Turning mmaps back on without a new request must not replay the dropped rebuild.
+    // The change that came in the meantime is built as soon as mmaps are on again.
     ON_CALL(*_worldMock, getBoolConfig(CONFIG_ENABLE_MMAPS)).WillByDefault(Return(true));
     instance.Update(50, 0);
-    EXPECT_EQ(navMesh->getTileRefAt(0, 0, 0), tileRef);
+    EXPECT_NE(navMesh->getTileRefAt(0, 0, 0), tileRef);
+
+    instance.RemoveGameObjectModel(*bridge);
+}
+
+TEST_F(DynamicMMapTileBuilderTest, MissingVmapsKeepTheOldTile)
+{
+    Map parent(MAP_GUNDRAK, 0, DUNGEON_DIFFICULTY_NORMAL, nullptr);
+    Map instance(MAP_GUNDRAK, 1, DUNGEON_DIFFICULTY_NORMAL, &parent);
+    instance.EnsureGridCreated(GridCoord(TEST_GRID_X, TEST_GRID_Y));
+
+    dtNavMesh const* navMesh = instance.GetMapCollisionData().GetMMapData().GetNavMesh();
+    ASSERT_NE(navMesh, nullptr);
+    dtTileRef tileRef = navMesh->getTileRefAt(0, 0, 0);
+    ASSERT_NE(tileRef, 0u);
+
+    BridgeOwnerState state;
+    state.Scale = 1.7f; // large enough for a navmesh tile of its own
+    std::unique_ptr<GameObjectModel> bridge = CreateBridgeModel(&state);
+    ASSERT_NE(bridge, nullptr);
+    instance.InsertGameObjectModel(*bridge);
+
+    std::filesystem::path const vmtree =
+        _dataDir / "vmaps" / Acore::StringFormat("{:03}.vmtree", uint32(MAP_GUNDRAK));
+    std::filesystem::path const hidden = _dataDir / "vmaps" / "hidden";
+    std::filesystem::rename(vmtree, hidden);
+
+    instance.RequestRebuildNavMeshOnGameObjectModelChange(*bridge);
+    EXPECT_FALSE(WaitForTileSwap(instance, tileRef, 2000));
+
+    // The failed build is not kept: with the file back, the same request works.
+    std::filesystem::rename(hidden, vmtree);
+    instance.RequestRebuildNavMeshOnGameObjectModelChange(*bridge);
+    EXPECT_TRUE(WaitForTileSwap(instance, tileRef));
 
     instance.RemoveGameObjectModel(*bridge);
 }

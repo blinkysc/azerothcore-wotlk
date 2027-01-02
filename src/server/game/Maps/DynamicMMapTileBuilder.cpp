@@ -20,12 +20,16 @@
 #include "DisableMgr.h"
 #include "DynamicTree.h"
 #include "GameObjectModel.h"
+#include "IVMapMgr.h"
+#include "Log.h"
 #include "MMapMgr.h"
 #include "Map.h"
 #include "MapCollisionData.h"
 #include "MapDefines.h"
+#include "MapTree.h"
 #include "TerrainBuilder.h"
 #include "TileBuilder.h"
+#include "VMapMgr2.h"
 #include "World.h"
 #include "WorldModel.h"
 #include <G3D/Array.h>
@@ -39,6 +43,8 @@
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -165,6 +171,17 @@ namespace
         if (!MMAP::MMapMgr::ReadTileHeader(mapId, static_cast<int32>(gridX), static_cast<int32>(gridY),
                                            tileHeader, item.DataPath))
             return {};
+
+        // Without the walls of the map the old tile is better than a new one.
+        std::filesystem::path const vmapsPath = std::filesystem::path(item.DataPath) / "vmaps";
+        std::ifstream const mapTree(vmapsPath / VMAP::VMapMgr2::getMapFileName(mapId), std::ios::binary);
+        if (!mapTree || VMAP::StaticMapTree::CanLoadMap(vmapsPath.string(), mapId, gridX, gridY) ==
+            VMAP::LoadResult::VersionMismatch)
+        {
+            LOG_ERROR("maps", "Navmesh tile {:03} [{:02},{:02}] not rebuilt: vmaps missing or outdated",
+                      mapId, gridX, gridY);
+            return {};
+        }
 
         MMAP::TerrainBuilder terrainBuilder(item.DataPath, tileHeader.usesLiquids == 0);
         MMAP::MeshData meshData;
@@ -332,12 +349,9 @@ namespace MMAP
 
     void DynamicTileBuilder::Update()
     {
+        // Changed tiles wait here until pathfinding is on again.
         if (!DisableMgr::IsPathfindingEnabled(_map))
-        {
-            _tilesToRebuild.clear();
-            _pendingSwaps.clear();
             return;
-        }
 
         if (!_tilesToRebuild.empty())
         {
